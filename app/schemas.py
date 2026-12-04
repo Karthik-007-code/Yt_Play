@@ -1,0 +1,125 @@
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class HealthResponse(BaseModel):
+    status: str
+    keys_configured: dict[str, bool]
+    groq_model: str
+    embed_model: str
+    embed_dim: int
+    qdrant_collection: str
+
+
+class IngestRequest(BaseModel):
+    url: str = Field(..., min_length=10, max_length=2048)
+    force: bool = False
+    max_videos: int | None = Field(default=None, ge=1, le=500)
+
+    @field_validator("url")
+    @classmethod
+    def strip_url(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("URL must not be empty.")
+        return cleaned
+
+
+class IngestResponse(BaseModel):
+    job_id: str
+    playlist_id: str
+
+
+class SkippedVideo(BaseModel):
+    video_id: str
+    title: str
+    reason: str
+
+
+class VideoProgress(BaseModel):
+    video_id: str
+    title: str
+    status: Literal["pending", "processing", "indexed", "skipped", "failed"]
+    reason: str | None = None
+    chunks_count: int = 0
+    language: str | None = None
+
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    playlist_id: str
+    playlist_title: str | None = None
+    status: Literal["queued", "running", "done", "failed"]
+    total_videos: int = 0
+    processed: int = 0
+    indexed: int = 0
+    skipped: list[SkippedVideo] = Field(default_factory=list)
+    videos: list[VideoProgress] = Field(default_factory=list)
+    error: str | None = None
+
+
+class PlaylistSummary(BaseModel):
+    playlist_id: str
+    playlist_title: str
+    video_count: int
+    chunk_count: int
+    thumbnail: str | None = None
+
+
+class PlaylistVideo(BaseModel):
+    video_id: str
+    video_title: str
+    channel: str | None = None
+    duration: float | None = None
+    language: str | None = None
+    chunk_count: int = 0
+    video_url: str
+    thumbnail: str | None = None
+
+
+class DeletePlaylistResponse(BaseModel):
+    playlist_id: str
+    deleted: bool
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    playlist_id: str = Field(..., min_length=1, max_length=200)
+    question: str = Field(..., min_length=1, max_length=2000)
+    video_id: str | None = Field(default=None, max_length=64)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+    top_k: int = Field(default=6, ge=1, le=20)
+    stream: bool = False
+
+    @field_validator("question")
+    @classmethod
+    def clean_question(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Question must not be empty.")
+        return cleaned
+
+
+class SourceCitation(BaseModel):
+    id: str
+    video_id: str
+    video_title: str
+    start_seconds: float
+    end_seconds: float
+    timestamp_label: str
+    deep_link: str
+    text_snippet: str
+    score: float
+    cited: bool = True
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    sources: list[SourceCitation] = Field(default_factory=list)
+    rewritten_question: str | None = None
+    found: bool = True

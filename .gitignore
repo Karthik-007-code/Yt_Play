@@ -1,0 +1,13 @@
+.venv/
+.env
+qdrant_storage/
+qdrant_data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store

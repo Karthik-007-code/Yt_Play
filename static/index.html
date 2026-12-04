@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PlayTube — YouTube Playlist RAG Analyser</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  >
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">▶</span>
+        <div>
+          <h1>PlayTube</h1>
+          <p class="brand-subtitle">Ask questions across YouTube playlists in English, हिंदी, or Hinglish</p>
+        </div>
+      </div>
+      <div class="health-pill" id="health-status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Checking backend…</span>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="workspace" tabindex="-1">
+    <section class="chat-column" aria-label="Playlist indexing and Q&amp;A">
+      <section class="card ingest-card" aria-labelledby="ingest-heading">
+        <h2 id="ingest-heading">1. Index a Playlist or Video</h2>
+        <form id="ingest-form" class="ingest-form" novalidate>
+          <div class="field-group">
+            <label for="playlist-url">YouTube playlist or video URL</label>
+            <div class="url-row">
+              <input
+                id="playlist-url"
+                name="url"
+                type="url"
+                placeholder="https://www.youtube.com/playlist?list=..."
+                required
+                aria-describedby="url-help url-error"
+              >
+              <button type="submit" id="ingest-btn" class="btn btn-primary">Index playlist</button>
+            </div>
+            <p id="url-help" class="field-hint">Supports playlist links, watch links with <code>list=</code>, or single video URLs.</p>
+            <p id="url-error" class="field-error" role="alert" hidden></p>
+          </div>
+          <label class="checkbox-label" for="force-ingest">
+            <input id="force-ingest" type="checkbox">
+            <span>Force re-index already stored videos</span>
+          </label>
+        </form>
+
+        <div id="ingest-progress-card" class="progress-panel" hidden aria-live="polite">
+          <div class="progress-header">
+            <strong id="ingest-status-label">Queued…</strong>
+            <span id="ingest-counts" class="muted">0 / 0</span>
+          </div>
+          <progress id="ingest-progress-bar" max="100" value="0"></progress>
+          <div id="ingest-warning" class="banner banner-warning" role="status" hidden></div>
+          <div id="ingest-error" class="banner banner-error" role="alert" hidden></div>
+          <details id="ingest-details" class="ingest-details">
+            <summary>Per-video progress</summary>
+            <ul id="ingest-video-list" class="ingest-video-list"></ul>
+          </details>
+        </div>
+      </section>
+
+      <section class="card selector-card" aria-labelledby="playlist-heading">
+        <div class="selector-grid">
+          <div class="field-group">
+            <label for="playlist-select">Indexed playlist</label>
+            <div class="select-row">
+              <select id="playlist-select">
+                <option value="">No indexed playlists yet</option>
+              </select>
+              <button
+                type="button"
+                id="delete-playlist-btn"
+                class="btn btn-ghost-danger"
+                disabled
+              >Delete</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="video-filter">Filter by video (optional)</label>
+            <select id="video-filter" disabled>
+              <option value="">All videos in playlist</option>
+            </select>
+          </div>
+        </div>
+        <h2 id="playlist-heading" class="visually-hidden">Playlist selection</h2>
+      </section>
+
+      <section class="card chat-card" aria-labelledby="chat-heading">
+        <div class="chat-card-header">
+          <h2 id="chat-heading">2. Ask Questions</h2>
+          <button type="button" id="clear-chat-btn" class="btn btn-secondary btn-sm">Clear chat</button>
+        </div>
+
+        <div id="chat-messages" class="chat-messages" aria-live="polite">
+          <div id="chat-empty-state" class="empty-state">
+            <p class="empty-title">Select or index a playlist to start asking questions.</p>
+            <p class="muted">Answers are strictly grounded in transcripts with clickable timestamp citations.</p>
+            <div class="sample-prompts" aria-label="Sample questions">
+              <button type="button" class="sample-chip" data-prompt="Summarize the key takeaways from this playlist.">Summarize key takeaways</button>
+              <button type="button" class="sample-chip" data-prompt="इस प्लेलिस्ट में मुख्य विषय क्या हैं?">इस प्लेलिस्ट में मुख्य विषय क्या हैं?</button>
+              <button type="button" class="sample-chip" data-prompt="Is playlist mein sabse important concept kya samjhaya hai?">Hinglish mein samjhao</button>
+            </div>
+          </div>
+        </div>
+
+        <form id="chat-form" class="chat-form">
+          <label for="chat-input" class="visually-hidden">Ask a question about the selected playlist</label>
+          <textarea
+            id="chat-input"
+            rows="2"
+            maxlength="2000"
+            placeholder="Ask in English, हिंदी, or Hinglish… (Shift+Enter for new line)"
+            disabled
+          ></textarea>
+          <button type="submit" id="chat-send-btn" class="btn btn-primary" disabled>Ask</button>
+        </form>
+      </section>
+    </section>
+
+    <aside class="player-column" aria-label="Video player and playlist videos">
+      <section class="card player-card">
+        <div class="player-meta">
+          <h2 id="now-playing-title">Video Player</h2>
+          <span id="now-playing-time" class="badge" hidden>00:00</span>
+        </div>
+        <div class="player-aspect">
+          <div id="yt-player"></div>
+          <div id="player-placeholder" class="player-placeholder">
+            <p>Click any citation chip or video below to play it here at the exact timestamp.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card videos-card" aria-labelledby="videos-heading">
+        <div class="videos-header">
+          <h2 id="videos-heading">Playlist Videos</h2>
+          <span id="videos-count" class="muted">0 videos</span>
+        </div>
+        <ul id="playlist-videos-list" class="video-list">
+          <li class="video-empty muted">No playlist selected.</li>
+        </ul>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="confirm-delete-dialog" closedby="any" aria-labelledby="delete-dialog-title">
+    <form method="dialog" class="dialog-form">
+      <h2 id="delete-dialog-title">Delete indexed playlist?</h2>
+      <p id="delete-dialog-desc">This removes all stored transcript vectors for this playlist from Qdrant.</p>
+      <div class="dialog-actions">
+        <button value="cancel" class="btn btn-secondary">Cancel</button>
+        <button value="confirm" class="btn btn-danger">Delete vectors</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="https://www.youtube.com/iframe_api" async></script>
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>

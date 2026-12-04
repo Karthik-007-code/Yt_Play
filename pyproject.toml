@@ -2,7 +2,16 @@
 name = "yt-playlist-rag"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "fastapi>=0.165.1",
+    "google-genai>=3.7.0",
+    "groq>=1.7.0",
+    "pydantic-settings>=2.16.4",
+    "qdrant-client>=1.20.0",
+    "uvicorn[standard]>=0.55.0",
+    "youtube-transcript-api>=1.2.6",
+    "yt-dlp>=2026.11.23",
+]
 
 [dependency-groups]
 dev = [
@@ -10,3 +19,6 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
