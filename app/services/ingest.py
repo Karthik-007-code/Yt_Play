@@ -5,7 +5,13 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 
-from app.schemas import IngestResponse, JobStatusResponse, SkippedVideo, VideoProgress
+from app.schemas import (
+    IngestResponse,
+    JobStatusResponse,
+    PlaylistVideo,
+    SkippedVideo,
+    VideoProgress,
+)
 from app.services.chunker import chunk_transcript
 from app.services.embeddings import EmbeddingError, EmbeddingService
 from app.services.vector_store import QdrantVectorStore, VectorStoreError
@@ -19,13 +25,19 @@ from app.services.youtube import (
     list_playlist_videos,
     parse_youtube_url,
 )
+from app.workspaces import WorkspaceStore
 
 logger = logging.getLogger(__name__)
+
+
+class PlaylistBusy(RuntimeError):
+    """A change to the same playlist is already in progress."""
 
 
 @dataclass
 class _JobRecord:
     job_id: str
+    tenant_id: str
     playlist_id: str
     playlist_title: str | None = None
     status: str = "queued"
@@ -58,29 +70,77 @@ class IngestionManager:
         self,
         embeddings: EmbeddingService,
         vector_store: QdrantVectorStore,
+        catalog: WorkspaceStore,
         default_max_videos: int = 50,
         concurrency: int = 3,
     ) -> None:
         self.embeddings = embeddings
         self.vector_store = vector_store
+        self.catalog = catalog
         self.default_max_videos = default_max_videos
         self.concurrency = concurrency
         self._jobs: dict[str, _JobRecord] = {}
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._active: set[tuple[str, str]] = set()
+        self._workers = asyncio.Semaphore(concurrency)
+        self._collection_lock = asyncio.Lock()
+        self._collection_ready = False
+
+    def _claim(self, tenant_id: str, playlist_id: str) -> tuple[str, str]:
+        key = (tenant_id, playlist_id)
+        if key in self._active:
+            raise PlaylistBusy(
+                "This playlist is being updated. Try again when it's finished."
+            )
+        self._active.add(key)
+        return key
+
+    async def delete_playlist(self, tenant_id: str, playlist_id: str) -> bool:
+        key = self._claim(tenant_id, playlist_id)
+        try:
+            videos = await asyncio.to_thread(
+                self.catalog.list_videos, tenant_id, playlist_id
+            )
+            if not videos:
+                return False
+            # A watch-only playlist can be removed without Qdrant.
+            if any(
+                v.chunk_count or v.transcript_status in {"pending", "error"}
+                for v in videos
+            ):
+                await self._ensure_collection()
+                await asyncio.to_thread(
+                    self.vector_store.delete_playlist, playlist_id, tenant_id=tenant_id
+                )
+            return await asyncio.to_thread(
+                self.catalog.delete_playlist, tenant_id, playlist_id
+            )
+        finally:
+            self._active.discard(key)
+
+    async def _ensure_collection(self) -> None:
+        async with self._collection_lock:
+            if not self._collection_ready:
+                await asyncio.to_thread(self.vector_store.ensure_collection)
+                self._collection_ready = True
 
     def start_ingest(
         self,
         url: str,
         force: bool = False,
         max_videos: int | None = None,
+        *,
+        tenant_id: str,
     ) -> IngestResponse:
         """Validate YouTube URL, create background job, and return job_id immediately."""
         parsed = parse_youtube_url(url)
-        limit = max_videos if max_videos is not None else self.default_max_videos
+        limit = min(max_videos or self.default_max_videos, self.default_max_videos)
+        key = self._claim(tenant_id, parsed.playlist_id)
         job_id = str(uuid.uuid4())
         record = _JobRecord(
             job_id=job_id,
+            tenant_id=tenant_id,
             playlist_id=parsed.playlist_id,
             status="queued",
         )
@@ -88,14 +148,23 @@ class IngestionManager:
 
         task = asyncio.create_task(self._run_job(record, parsed, force, limit))
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def finished(completed: asyncio.Task[None]) -> None:
+            self._tasks.discard(completed)
+            self._active.discard(key)
+
+        task.add_done_callback(finished)
 
         return IngestResponse(job_id=job_id, playlist_id=parsed.playlist_id)
 
-    def get_job(self, job_id: str) -> JobStatusResponse | None:
+    def get_job(self, job_id: str, *, tenant_id: str) -> JobStatusResponse | None:
         """Return current job progress snapshot or None if unknown."""
         record = self._jobs.get(job_id)
-        return record.to_schema() if record is not None else None
+        return (
+            record.to_schema()
+            if record is not None and record.tenant_id == tenant_id
+            else None
+        )
 
     async def _run_job(
         self,
@@ -106,9 +175,40 @@ class IngestionManager:
     ) -> None:
         record.status = "running"
         try:
-            await asyncio.to_thread(self.vector_store.ensure_collection)
-            playlist: PlaylistMetadata = await asyncio.to_thread(
-                list_playlist_videos, parsed, max_videos
+            try:
+                async with self._workers:
+                    playlist = await asyncio.to_thread(
+                        list_playlist_videos, parsed, max_videos
+                    )
+            except YouTubeFetchError:
+                if parsed.kind != "video" or not parsed.video_id:
+                    raise
+                # Browser playback is independent of server-side metadata and captions.
+                vid = parsed.video_id
+                playlist = PlaylistMetadata(
+                    parsed.playlist_id,
+                    f"YouTube video {vid}",
+                    [
+                        VideoMetadata(
+                            vid,
+                            f"YouTube video {vid}",
+                            None,
+                            None,
+                            f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                            parsed.canonical_url,
+                        ),
+                    ],
+                )
+            previous = await asyncio.to_thread(
+                self.catalog.list_videos, record.tenant_id, playlist.playlist_id
+            )
+            existing = {v.video_id: v for v in previous}
+            await asyncio.to_thread(
+                self.catalog.save_playlist,
+                record.tenant_id,
+                playlist.playlist_id,
+                playlist.title,
+                [self._catalog_video(v) for v in playlist.videos],
             )
             record.playlist_title = playlist.title
             record.total_videos = len(playlist.videos)
@@ -121,7 +221,6 @@ class IngestionManager:
                 for v in playlist.videos
             ]
 
-            semaphore = asyncio.Semaphore(self.concurrency)
             await asyncio.gather(
                 *(
                     self._process_video(
@@ -130,7 +229,7 @@ class IngestionManager:
                         playlist=playlist,
                         video=video,
                         force=force,
-                        semaphore=semaphore,
+                        previous=existing.get(video.video_id),
                     )
                     for idx, video in enumerate(playlist.videos)
                 )
@@ -144,14 +243,14 @@ class IngestionManager:
                 record.indexed,
                 len(record.skipped),
             )
-        except (YouTubeFetchError, VectorStoreError, EmbeddingError) as exc:
+        except YouTubeFetchError:
             logger.exception("Ingestion job %s failed", record.job_id)
             record.status = "failed"
-            record.error = str(exc)
-        except Exception as exc:
+            record.error = "Could not load this playlist from YouTube. Check the link and try again."
+        except Exception:
             logger.exception("Unexpected error in ingestion job %s", record.job_id)
             record.status = "failed"
-            record.error = f"Unexpected ingestion error: {exc}"
+            record.error = "Could not add this playlist. Try again later."
 
     async def _process_video(
         self,
@@ -160,9 +259,9 @@ class IngestionManager:
         playlist: PlaylistMetadata,
         video: VideoMetadata,
         force: bool,
-        semaphore: asyncio.Semaphore,
+        previous: PlaylistVideo | None,
     ) -> None:
-        async with semaphore:
+        async with self._workers:
             record.videos[idx] = VideoProgress(
                 video_id=video.video_id,
                 title=video.title,
@@ -171,37 +270,34 @@ class IngestionManager:
 
             try:
                 if video.unavailable_reason:
-                    await self._mark_skipped(record, idx, video, video.unavailable_reason)
+                    await self._mark_skipped(
+                        record, idx, video, video.unavailable_reason, previous
+                    )
                     return
 
-                if not force:
-                    already = await asyncio.to_thread(
-                        self.vector_store.is_video_indexed,
-                        playlist.playlist_id,
-                        video.video_id,
+                if not force and previous and previous.transcript_status == "ready":
+                    await self._mark_ready(
+                        record, idx, video, previous.chunk_count, previous.language
                     )
-                    if already:
-                        async with self._lock:
-                            record.videos[idx] = VideoProgress(
-                                video_id=video.video_id,
-                                title=video.title,
-                                status="indexed",
-                                reason="Already indexed",
-                            )
-                            record.processed += 1
-                            record.indexed += 1
-                        return
+                    return
 
                 transcript = await asyncio.to_thread(fetch_transcript, video.video_id)
                 chunks = chunk_transcript(transcript.segments)
                 if not chunks:
                     await self._mark_skipped(
-                        record, idx, video, "Transcript contained no usable text"
+                        record,
+                        idx,
+                        video,
+                        "Transcript contained no usable text",
+                        previous,
                     )
                     return
 
+                await self._ensure_collection()
                 texts = [chunk.text for chunk in chunks]
-                vectors = await asyncio.to_thread(self.embeddings.embed_documents, texts)
+                vectors = await asyncio.to_thread(
+                    self.embeddings.embed_documents, texts
+                )
 
                 payloads = [
                     {
@@ -222,45 +318,102 @@ class IngestionManager:
                     for chunk in chunks
                 ]
 
-                if force:
+                if force or (previous and previous.transcript_status == "error"):
                     await asyncio.to_thread(
-                        self.vector_store.delete_video_chunks, video.video_id
+                        self.vector_store.delete_video_chunks,
+                        video.video_id,
+                        playlist_id=playlist.playlist_id,
+                        tenant_id=record.tenant_id,
+                    )
+                    # A failure after deletion must not claim that answers still work.
+                    previous = None
+                    await asyncio.to_thread(
+                        self.catalog.save_video,
+                        record.tenant_id,
+                        record.playlist_id,
+                        self._catalog_video(video),
                     )
 
                 await asyncio.to_thread(
-                    self.vector_store.upsert_chunks, payloads, vectors
+                    self.vector_store.upsert_chunks,
+                    payloads,
+                    vectors,
+                    tenant_id=record.tenant_id,
+                )
+                await self._mark_ready(
+                    record, idx, video, len(chunks), transcript.language_code
                 )
 
-                async with self._lock:
-                    record.videos[idx] = VideoProgress(
-                        video_id=video.video_id,
-                        title=video.title,
-                        status="indexed",
-                        chunks_count=len(chunks),
-                        language=transcript.language_code,
-                    )
-                    record.processed += 1
-                    record.indexed += 1
-
-            except TranscriptSkippedError as exc:
-                await self._mark_skipped(record, idx, video, exc.reason)
-            except (EmbeddingError, VectorStoreError) as exc:
-                logger.warning(
-                    "Service error indexing video %s (%s): %s",
-                    video.video_id,
-                    video.title,
-                    exc,
+            except TranscriptSkippedError:
+                await self._mark_skipped(
+                    record, idx, video, "No readable captions available", previous
                 )
-                await self._mark_skipped(record, idx, video, str(exc))
-            except Exception as exc:
+            except (EmbeddingError, VectorStoreError):
                 logger.exception(
-                    "Unexpected error indexing video %s (%s)",
-                    video.video_id,
-                    video.title,
+                    "Service error preparing captions for %s", video.video_id
                 )
                 await self._mark_skipped(
-                    record, idx, video, f"Unexpected error: {type(exc).__name__}"
+                    record,
+                    idx,
+                    video,
+                    "Couldn't prepare captions. Try again later.",
+                    previous,
+                    error=True,
                 )
+            except Exception:
+                logger.exception(
+                    "Unexpected error preparing captions for %s", video.video_id
+                )
+                await self._mark_skipped(
+                    record,
+                    idx,
+                    video,
+                    "Couldn't prepare captions. Try again later.",
+                    previous,
+                    error=True,
+                )
+
+    @staticmethod
+    def _catalog_video(video: VideoMetadata, **fields) -> PlaylistVideo:
+        return PlaylistVideo(
+            video_id=video.video_id,
+            video_title=video.title,
+            channel=video.channel,
+            duration=video.duration,
+            video_url=video.video_url,
+            thumbnail=video.thumbnail,
+            **fields,
+        )
+
+    async def _mark_ready(
+        self,
+        record: _JobRecord,
+        idx: int,
+        video: VideoMetadata,
+        chunk_count: int,
+        language: str | None,
+    ) -> None:
+        await asyncio.to_thread(
+            self.catalog.save_video,
+            record.tenant_id,
+            record.playlist_id,
+            self._catalog_video(
+                video,
+                transcript_status="ready",
+                chunk_count=chunk_count,
+                language=language,
+            ),
+        )
+        async with self._lock:
+            record.videos[idx] = VideoProgress(
+                video_id=video.video_id,
+                title=video.title,
+                status="indexed",
+                chunks_count=chunk_count,
+                language=language,
+            )
+            record.processed += 1
+            record.indexed += 1
 
     async def _mark_skipped(
         self,
@@ -268,7 +421,21 @@ class IngestionManager:
         idx: int,
         video: VideoMetadata,
         reason: str,
+        previous: PlaylistVideo | None,
+        *,
+        error: bool = False,
     ) -> None:
+        if previous is None or previous.transcript_status != "ready":
+            await asyncio.to_thread(
+                self.catalog.save_video,
+                record.tenant_id,
+                record.playlist_id,
+                self._catalog_video(
+                    video,
+                    transcript_status="error" if error else "unavailable",
+                    transcript_note=reason,
+                ),
+            )
         async with self._lock:
             record.videos[idx] = VideoProgress(
                 video_id=video.video_id,

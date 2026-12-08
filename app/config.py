@@ -25,7 +25,9 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = Field(
         default="",
-        validation_alias=AliasChoices("gemini_api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        validation_alias=AliasChoices(
+            "gemini_api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"
+        ),
     )
     gemini_embed_model: str = Field(
         default="gemini-embedding-001",
@@ -50,6 +52,11 @@ class Settings(BaseSettings):
         default="play_tube",
         validation_alias=AliasChoices("qdrant_collection", "QDRANT_COLLECTION"),
     )
+
+    workspace_db_path: str = "data/playtube.sqlite3"
+    session_secure: bool = False
+    session_ttl_seconds: int = Field(default=604800, ge=300, le=2592000)
+    allow_signup: bool = True
 
     max_playlist_videos: int = Field(
         default=50,

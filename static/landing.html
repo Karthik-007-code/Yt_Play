@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <meta name="description" content="Watch YouTube videos, ask questions about their captions, and jump straight to the answer.">
+  <title>PlayTube | Find the moment that matters</title>
+  <link rel="stylesheet" href="/static/landing.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap topbar">
+    <a href="/" class="brand" aria-label="PlayTube home"><span class="logo" aria-hidden="true"></span>PlayTube</a>
+    <nav aria-label="Main navigation">
+      <a class="nav-how" href="#how">How it works</a>
+      <a class="button outline" href="/workspace">Open workspace <span aria-hidden="true">→</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> YOUR YOUTUBE STUDY SPACE</p>
+        <h1 id="hero-title">Find the moment <em>that matters.</em></h1>
+        <p class="intro">Turn a long tutorial or an entire playlist into something you can ask questions about. Every answer points you back to the moment it came from.</p>
+        <div class="actions">
+          <a class="button primary" href="/workspace">Open workspace <span aria-hidden="true">→</span></a>
+          <a class="secondary" href="#how">See how it works <span aria-hidden="true">↓</span></a>
+        </div>
+        <p class="languages">Ask in English, <span lang="hi">हिंदी</span>, or Hinglish.</p>
+      </div>
+      <figure class="preview" aria-label="Example of video playback alongside a transcript-based answer with a timestamp">
+        <div class="window-bar"><span class="window-label"><span aria-hidden="true"></span> WORKSPACE PREVIEW</span><span class="window-example">SAMPLE VIDEO</span></div>
+        <div class="viewer">
+          <div class="video-panel">
+            <div class="video-graphic">
+              <svg viewBox="0 0 400 190" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+                <defs>
+                  <pattern id="grid" width="19" height="19" patternUnits="userSpaceOnUse"><path d="M19 0H0v19" fill="none" stroke="#42252a" stroke-width="1"/></pattern>
+                  <radialGradient id="glow"><stop stop-color="#6f2932"/><stop offset="1" stop-color="#1c1114"/></radialGradient>
+                </defs>
+                <path fill="url(#glow)" d="M0 0h400v190H0z"/><path fill="url(#grid)" d="M0 0h400v190H0z"/>
+                <g fill="none" stroke="#a6545c" stroke-width="1.25">
+                  <path d="m44 139 40-43 39 16 54-69 51 96 75-40 53-66M43 40l41 56 59-54 34 1 53 32 73 24 51 43M123 112l55 37 50-10 2-64 65-35 61-7M84 96l8 53 31-37m107-37 44 83 29-59"/>
+                  <circle cx="200" cy="94" r="54" opacity=".75"/>
+                </g>
+                <g fill="#d1848b"><circle cx="44" cy="139" r="3"/><circle cx="84" cy="96" r="4"/><circle cx="123" cy="112" r="4"/><circle cx="177" cy="43" r="3"/><circle cx="228" cy="139" r="4"/><circle cx="303" cy="99" r="4"/><circle cx="356" cy="33" r="3"/><circle cx="295" cy="40" r="3"/><circle cx="143" cy="42" r="3"/></g>
+                <circle cx="200" cy="94" r="25" fill="#e51b29"/><path d="m195 84 15 10-15 10z" fill="#fff"/>
+              </svg>
+            </div>
+            <div class="playback" aria-hidden="true"><div class="track"><span></span></div><span>04:32 / 12:48</span></div>
+            <p class="video-title">A visual guide to embeddings</p>
+            <p class="video-meta">Example tutorial <span aria-hidden="true">·</span> 12 minutes</p>
+          </div>
+          <div class="qa-panel">
+            <p class="panel-label">ASK ABOUT THE VIDEO</p>
+            <p class="question">Why do similar words sit closer together?</p>
+            <p class="answer">Embeddings put words used in similar contexts near each other.</p>
+            <span class="timestamp"><span class="timestamp-play" aria-hidden="true"></span> 04:32 <span class="timestamp-label">Jump to moment</span></span>
+          </div>
+        </div>
+      </figure>
+    </section>
+    <section class="steps wrap" id="how" aria-labelledby="steps-title">
+      <header class="section-heading">
+        <p class="eyebrow"><span></span> HOW IT WORKS</p>
+        <h2 id="steps-title">From link to answer in three steps.</h2>
+      </header>
+      <div class="steps-grid">
+        <article><span class="step-number">01</span><h3>Add a YouTube link</h3><p>Paste one video or a playlist to open it in your workspace.</p></article>
+        <article><span class="step-number">02</span><h3>Ask your question</h3><p>PlayTube uses available captions to answer. No captions? You can still watch videos YouTube allows to be embedded.</p></article>
+        <article><span class="step-number">03</span><h3>Jump to the source</h3><p>Select a timestamp in the answer to watch that part of the video yourself.</p></article>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap footer">
+    <a href="/" class="brand" aria-label="PlayTube home"><span class="logo" aria-hidden="true"></span>PlayTube</a>
+    <p>An independent study tool for YouTube videos.</p>
+    <a class="secondary" href="/workspace">Go to workspace <span aria-hidden="true">→</span></a>
+  </footer>
+</body>
+</html>

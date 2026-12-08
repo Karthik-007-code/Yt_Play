@@ -76,6 +76,17 @@ class PlaylistVideo(BaseModel):
     chunk_count: int = 0
     video_url: str
     thumbnail: str | None = None
+    transcript_status: Literal["pending", "ready", "unavailable", "error"] = "pending"
+    transcript_note: str | None = None
+
+
+class AccountCredentials(BaseModel):
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9._-]+$")
+    password: str = Field(min_length=12, max_length=128)
+
+
+class AccountResponse(BaseModel):
+    username: str
 
 
 class DeletePlaylistResponse(BaseModel):

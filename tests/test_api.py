@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
-from app.schemas import PlaylistSummary, PlaylistVideo
+from app.schemas import PlaylistVideo
 from app.services.ingest import IngestionManager
 from app.services.vector_store import RetrievedChunk
 from app.services.youtube import (
@@ -19,9 +20,10 @@ from app.services.youtube import (
     TranscriptSkippedError,
     VideoMetadata,
 )
+from app.workspaces import WorkspaceStore
 
 
-def _test_settings() -> Settings:
+def _test_settings(tmp_path: Path) -> Settings:
     return Settings(
         groq_api_key="test-groq",
         groq_model="llama-3.3-70b-versatile",
@@ -32,6 +34,7 @@ def _test_settings() -> Settings:
         qdrant_api_key="test-qdrant",
         qdrant_collection="play_tube",
         relevance_threshold=0.5,
+        workspace_db_path=str(tmp_path / "workspaces.sqlite3"),
     )
 
 
@@ -62,8 +65,10 @@ def test_settings_accepts_google_api_key_alias(monkeypatch: pytest.MonkeyPatch) 
     assert s.gemini_api_key == "goog-123"
 
 
-def test_health_chat_playlist_and_stream_endpoints() -> None:
-    app = create_app(settings_override=_test_settings(), verify_collection_on_startup=False)
+def test_health_chat_playlist_and_stream_endpoints(tmp_path: Path) -> None:
+    app = create_app(
+        settings_override=_test_settings(tmp_path), verify_collection_on_startup=False
+    )
 
     class _FakeEmbeddings:
         def embed_query(self, q: str) -> list[float]:
@@ -77,33 +82,21 @@ def test_health_chat_playlist_and_stream_endpoints() -> None:
         def ensure_collection(self) -> None:
             return None
 
-        def search(self, query_vector, playlist_id, video_id=None, top_k=6):
+        def search(
+            self,
+            query_vector,
+            playlist_id,
+            video_id=None,
+            top_k=6,
+            *,
+            tenant_id,
+            ready_video_ids=None,
+        ):
+            assert tenant_id == tenant and ready_video_ids == {"v1"}
             return self.scores_to_return
 
-        def list_playlists(self):
-            return [
-                PlaylistSummary(
-                    playlist_id="PL1",
-                    playlist_title="Playlist 1",
-                    video_count=1,
-                    chunk_count=3,
-                )
-            ]
-
-        def list_playlist_videos(self, playlist_id: str):
-            return [
-                PlaylistVideo(
-                    video_id="v1",
-                    video_title="Embeddings 101",
-                    channel="AI",
-                    duration=120.0,
-                    language="en",
-                    chunk_count=3,
-                    video_url="https://www.youtube.com/watch?v=v1",
-                )
-            ]
-
-        def delete_playlist(self, playlist_id: str) -> bool:
+        def delete_playlist(self, playlist_id: str, *, tenant_id: str) -> bool:
+            assert tenant_id == tenant
             self.deleted_calls.append(playlist_id)
             return playlist_id == "PL1"
 
@@ -134,6 +127,34 @@ def test_health_chat_playlist_and_stream_endpoints() -> None:
         body = res.json()
         assert body["status"] == "ok"
         assert body["keys_configured"]["groq_api_key"] is True
+
+        assert client.get("/api/playlists").status_code == 401
+        assert (
+            client.post(
+                "/api/auth/signup",
+                json={
+                    "username": "alice",
+                    "password": "example correct horse",
+                },
+            ).status_code
+            == 200
+        )
+        catalog = app.state.workspace_store
+        tenant = catalog.authenticate("alice", "example correct horse").tenant_id
+        catalog.save_playlist(
+            tenant,
+            "PL1",
+            "Playlist 1",
+            [
+                PlaylistVideo(
+                    video_id="v1",
+                    video_title="Embeddings 101",
+                    chunk_count=3,
+                    transcript_status="ready",
+                    video_url="https://www.youtube.com/watch?v=v1",
+                ),
+            ],
+        )
 
         # Low relevance score -> no LLM call, honest not-found
         fake_vs.scores_to_return = [
@@ -194,7 +215,11 @@ def test_health_chat_playlist_and_stream_endpoints() -> None:
         # SSE streaming mode
         stream_res = client.post(
             "/api/chat",
-            json={"playlist_id": "PL1", "question": "What are embeddings?", "stream": True},
+            json={
+                "playlist_id": "PL1",
+                "question": "What are embeddings?",
+                "stream": True,
+            },
         )
         assert stream_res.status_code == 200
         assert "event: done" in stream_res.text
@@ -221,6 +246,7 @@ def test_health_chat_playlist_and_stream_endpoints() -> None:
 
 def test_ingestion_manager_skips_missing_transcript_without_failing(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     import app.services.ingest as ingest_mod
 
@@ -275,20 +301,27 @@ def test_ingestion_manager_skips_missing_transcript_without_failing(
     upserted: list[list[dict]] = []
     fake_store = SimpleNamespace(
         ensure_collection=lambda: None,
-        is_video_indexed=lambda pid, vid: False,
-        delete_video_chunks=lambda vid: None,
-        upsert_chunks=lambda payloads, vectors: upserted.append(payloads) or len(payloads),
+        upsert_chunks=lambda payloads, vectors, *, tenant_id: (
+            upserted.append(payloads) or len(payloads)
+        ),
     )
+
+    catalog = WorkspaceStore(tmp_path / "test.sqlite3")
+    alice = catalog.signup("alice", "example password")
+    bob = catalog.signup("bob", "example password 2")
 
     async def _run() -> None:
         manager = IngestionManager(
             embeddings=fake_embeddings,  # type: ignore[arg-type]
             vector_store=fake_store,  # type: ignore[arg-type]
             concurrency=2,
+            catalog=catalog,
         )
-        resp = manager.start_ingest("https://www.youtube.com/playlist?list=PL_TEST")
+        resp = manager.start_ingest(
+            "https://www.youtube.com/playlist?list=PL_TEST", tenant_id=alice.tenant_id
+        )
         for _ in range(50):
-            job = manager.get_job(resp.job_id)
+            job = manager.get_job(resp.job_id, tenant_id=alice.tenant_id)
             if job and job.status in ("done", "failed"):
                 break
             await asyncio.sleep(0.02)
@@ -299,8 +332,121 @@ def test_ingestion_manager_skips_missing_transcript_without_failing(
         assert job.indexed == 1
         assert len(job.skipped) == 1
         assert job.skipped[0].video_id == "no_tx"
-        assert "disabled" in job.skipped[0].reason.lower()
+        assert "captions" in job.skipped[0].reason.lower()
+        assert manager.get_job(resp.job_id, tenant_id=bob.tenant_id) is None
+        videos = catalog.list_videos(alice.tenant_id, "PL_TEST")
+        assert len(videos) == 2 and videos[1].transcript_status == "unavailable"
+        assert videos[1].video_url.endswith("no_tx")
+        assert catalog.list_videos(bob.tenant_id, "PL_TEST") == []
         assert len(upserted) == 1
         assert upserted[0][0]["language"] == "hi"
 
     asyncio.run(_run())
+
+
+def test_two_workspaces_watch_only_persistence_and_session_revocation(
+    tmp_path, monkeypatch
+):
+    from app.services import ingest
+    from app.services.youtube import YouTubeFetchError
+
+    def unavailable_metadata(*args):
+        raise YouTubeFetchError("metadata unavailable")
+
+    def no_captions(*args):
+        raise TranscriptSkippedError("captions disabled")
+
+    def no_services(*args, **kwargs):
+        pytest.fail("Watch-only must not call vector storage, embeddings, or LLM")
+
+    monkeypatch.setattr(ingest, "list_playlist_videos", unavailable_metadata)
+    monkeypatch.setattr(ingest, "fetch_transcript", no_captions)
+    settings = _test_settings(tmp_path)
+    app = create_app(settings_override=settings, verify_collection_on_startup=False)
+    app.state.vector_store = SimpleNamespace(
+        ensure_collection=no_services, search=no_services, delete_playlist=no_services
+    )
+    app.state.embeddings = SimpleNamespace(embed_query=no_services)
+    app.state.llm = SimpleNamespace()
+    video_id = "dQw4w9WgXcQ"
+    playlist_id = f"video:{video_id}"
+    payload = {"url": f"https://youtu.be/{video_id}"}
+    alice_credentials = {"username": "alice", "password": "long example password"}
+    bob_credentials = {"username": "bob", "password": "different example password"}
+
+    import time
+
+    with TestClient(app) as alice:
+        assert alice.get("/").status_code == 200
+        assert alice.get("/workspace").status_code == 200
+        assert (
+            alice.post(
+                "/api/auth/signup",
+                json=alice_credentials,
+                headers={"Origin": "https://another.example"},
+            ).status_code
+            == 403
+        )
+        auth = alice.post("/api/auth/signup", json=alice_credentials)
+        assert (
+            auth.status_code == 200 and "httponly" in auth.headers["set-cookie"].lower()
+        )
+        assert "samesite=strict" in auth.headers["set-cookie"].lower()
+        assert (
+            alice.post(
+                "/api/auth/signup", json={**alice_credentials, "username": "ALICE"}
+            ).status_code
+            == 409
+        )
+        submitted = alice.post("/api/playlists/ingest", json=payload)
+        assert submitted.status_code == 202
+        job = submitted.json()["job_id"]
+        for _ in range(100):
+            result = alice.get(f"/api/jobs/{job}")
+            if result.json()["status"] == "done":
+                break
+            time.sleep(0.01)
+        assert result.json()["status"] == "done"
+        videos = alice.get(f"/api/playlists/{playlist_id}/videos").json()
+        assert videos[0]["transcript_status"] == "unavailable"
+        assert videos[0]["video_url"] == f"https://www.youtube.com/watch?v={video_id}"
+        assert alice.get("/api/playlists").json()[0]["chunk_count"] == 0
+        assert (
+            alice.post(
+                "/api/chat",
+                json={"playlist_id": playlist_id, "question": "What is said?"},
+            ).json()["found"]
+            is False
+        )
+
+        bob = TestClient(app)
+        assert bob.post("/api/auth/signup", json=bob_credentials).status_code == 200
+        assert bob.get(f"/api/jobs/{job}").status_code == 404
+        assert bob.get("/api/playlists").json() == []
+        assert bob.get(f"/api/playlists/{playlist_id}/videos").json() == []
+        assert bob.delete(f"/api/playlists/{playlist_id}").status_code == 404
+        old_session = alice.cookies.get("playtube_session")
+        assert alice.post("/api/auth/logout").status_code == 200
+        assert (
+            alice.get(
+                "/api/auth/me",
+                headers={
+                    "Cookie": f"playtube_session={old_session}",
+                },
+            ).status_code
+            == 401
+        )
+
+    restarted_app = create_app(
+        settings_override=settings, verify_collection_on_startup=False
+    )
+    restarted_app.state.vector_store = app.state.vector_store
+    restarted_app.state.embeddings = app.state.embeddings
+    restarted_app.state.llm = app.state.llm
+    with TestClient(restarted_app) as restarted:
+        assert (
+            restarted.post("/api/auth/login", json=alice_credentials).status_code == 200
+        )
+        assert restarted.get("/api/playlists").json()[0]["playlist_id"] == playlist_id
+        assert restarted.delete(f"/api/playlists/{playlist_id}").status_code == 200
+        assert restarted.get("/api/playlists").json() == []

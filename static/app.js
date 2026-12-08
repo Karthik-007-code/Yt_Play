@@ -5,14 +5,35 @@ const state = {
   history: [],
   activeJobId: null,
   pollTimer: null,
-  ytPlayer: null,
-  ytReady: false,
+  username: "",
+  sessionRevision: 0,
+  chatRevision: 0,
+  playlistRevision: 0,
+  authMode: "login",
+  videosLoading: false,
   currentVideoId: null,
-  pendingPlay: null,
   isBusy: false,
 };
 
 const els = {
+  main: document.getElementById("main-content"),
+  skipWorkspace: document.getElementById("skip-workspace"),
+  authGate: document.getElementById("auth-gate"),
+  authForm: document.getElementById("auth-form"),
+  authHeading: document.getElementById("auth-heading"),
+  authUsername: document.getElementById("auth-username"),
+  authPassword: document.getElementById("auth-password"),
+  authPasswordHelp: document.getElementById("auth-password-help"),
+  authSubmit: document.getElementById("auth-submit"),
+  authSwitch: document.getElementById("auth-switch"),
+  authError: document.getElementById("auth-error"),
+  sessionNotice: document.getElementById("session-notice"),
+  accountName: document.getElementById("account-name"),
+  logoutBtn: document.getElementById("logout-btn"),
+  player: document.getElementById("yt-player"),
+  playerFallback: document.getElementById("player-fallback"),
+  watchYouTube: document.getElementById("watch-youtube"),
+  emptyTitle: document.querySelector("#chat-empty-state .empty-title"),
   healthStatus: document.getElementById("health-status"),
   ingestForm: document.getElementById("ingest-form"),
   playlistUrl: document.getElementById("playlist-url"),
@@ -52,92 +73,227 @@ function formatTime(seconds) {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-// Safe DOM-based YouTube IFrame API initialization
-function initYouTubePlayer() {
-  if (state.ytPlayer) return;
-  state.ytPlayer = new window.YT.Player("yt-player", {
-    height: "100%",
-    width: "100%",
-    playerVars: {
-      rel: 0,
-      modestbranding: 1,
-      playsinline: 1,
-      origin: window.location.origin,
-    },
-    events: {
-      onReady: () => {
-        state.ytReady = true;
-        if (state.pendingPlay) {
-          const { videoId, seconds, title } = state.pendingPlay;
-          state.pendingPlay = null;
-          playVideoAt(videoId, seconds, title);
-        }
-      },
-    },
-  });
+const validVideoId = (value) => /^[A-Za-z0-9_-]{11}$/.test(value || "");
+
+function parseYouTubeLink(value) {
+  try {
+    const link = new URL(value);
+    if (!["https:", "http:"].includes(link.protocol) || link.username || link.password || link.port) return null;
+    const host = link.hostname;
+    const youtube = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(host);
+    const shortLink = ["youtu.be", "www.youtu.be"].includes(host);
+    if (!youtube && !shortLink) return null;
+    const path = link.pathname.split("/").filter(Boolean);
+    const rawId = shortLink
+      ? path[0]
+      : path[0] === "watch"
+        ? link.searchParams.get("v")
+        : ["shorts", "live", "embed", "v"].includes(path[0])
+          ? path[1]
+          : null;
+    const videoId = validVideoId(rawId) ? rawId : null;
+    return videoId || (youtube && link.searchParams.get("list")) ? { videoId } : null;
+  } catch {
+    return null;
+  }
 }
 
-window.onYouTubeIframeAPIReady = initYouTubePlayer;
-if (window.YT && window.YT.Player) {
-  initYouTubePlayer();
+function resetPlayer() {
+  state.currentVideoId = null;
+  els.player.replaceChildren();
+  els.playerPlaceholder.hidden = false;
+  els.playerFallback.hidden = true;
+  els.watchYouTube.removeAttribute("href");
+  els.nowPlayingTitle.textContent = "Video Player";
+  els.nowPlayingTime.hidden = true;
 }
 
 function playVideoAt(videoId, seconds = 0, title = "") {
-  if (!videoId) return;
+  if (!validVideoId(videoId) || !state.username) return;
   const startSec = Math.max(0, Math.floor(Number(seconds) || 0));
+  state.currentVideoId = videoId;
+  const videoTitle = title || "YouTube video";
 
   els.playerPlaceholder.hidden = true;
-  els.nowPlayingTitle.textContent = title || `Video ${videoId}`;
+  els.nowPlayingTitle.textContent = videoTitle;
   els.nowPlayingTime.textContent = formatTime(startSec);
   els.nowPlayingTime.hidden = false;
+  const watch = new URL("https://www.youtube.com/watch");
+  watch.searchParams.set("v", videoId);
+  if (startSec) watch.searchParams.set("t", startSec);
+  els.watchYouTube.href = watch.toString();
+  els.playerFallback.hidden = false;
 
   document.querySelectorAll(".video-item-btn").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.videoId === videoId);
   });
 
-  if (!state.ytReady || !state.ytPlayer) {
-    state.pendingPlay = { videoId, seconds: startSec, title };
-    return;
-  }
+  // The player is created on click and does not wait for captions or the IFrame API.
+  const embed = new URL(`https://www.youtube-nocookie.com/embed/${videoId}`);
+  embed.search = new URLSearchParams({ autoplay: "1", playsinline: "1", rel: "0", start: String(startSec) });
+  const frame = document.createElement("iframe");
+  frame.title = videoTitle;
+  frame.src = embed.toString();
+  frame.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+  frame.referrerPolicy = "strict-origin-when-cross-origin";
+  frame.allowFullscreen = true;
+  els.player.replaceChildren(frame);
 
-  if (state.currentVideoId === videoId) {
-    state.ytPlayer.seekTo(startSec, true);
-    state.ytPlayer.playVideo();
-  } else {
-    state.currentVideoId = videoId;
-    state.ytPlayer.loadVideoById({ videoId, startSeconds: startSec });
+  if (window.matchMedia("(max-width: 960px)").matches) {
+    const card = els.player.closest(".player-card");
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    card.scrollIntoView({ block: "nearest", behavior: reducedMotion ? "instant" : "smooth" });
   }
 }
 
 async function fetchJson(url, options = {}) {
-  const res = await fetch(url, options);
+  const authenticatedAtRequest = state.username;
+  const sessionRevision = state.sessionRevision;
+  const res = await fetch(url, { ...options, credentials: "same-origin" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Request failed (${res.status})`);
+    if (res.status === 401 && authenticatedAtRequest && sessionRevision === state.sessionRevision) {
+      showSignIn("Your session ended. Sign in again to continue.");
+    }
+    const detail = typeof data.detail === "string" ? data.detail : data.detail?.[0]?.msg;
+    const error = new Error(detail || `Request failed (${res.status})`);
+    error.status = res.status;
+    throw error;
   }
   return data;
+}
+
+function setAuthMode(mode) {
+  state.authMode = mode;
+  const signup = mode === "signup";
+  els.authHeading.textContent = signup ? "Create your workspace" : "Sign in to PlayTube";
+  els.authSubmit.textContent = signup ? "Create account" : "Sign in";
+  els.authSwitch.textContent = signup ? "Already have an account? Sign in" : "Create an account";
+  els.authUsername.pattern = "[A-Za-z0-9._\\-]{3,32}";
+  els.authUsername.title = "3–32 letters, numbers, periods, underscores, or hyphens";
+  els.authPassword.autocomplete = signup ? "new-password" : "current-password";
+  els.authPassword.minLength = signup ? 12 : 0;
+  els.authPasswordHelp.hidden = !signup;
+  els.authError.hidden = true;
+}
+
+function showSignIn(notice = "") {
+  state.username = "";
+  state.sessionRevision += 1;
+  state.playlistRevision += 1;
+  state.activeJobId = null;
+  clearTimeout(state.pollTimer);
+  state.playlists = [];
+  state.activePlaylistId = "";
+  state.videos = [];
+  state.videosLoading = false;
+  clearChat();
+  resetPlayer();
+  renderPlaylistDropdown();
+  els.main.hidden = true;
+  els.skipWorkspace.hidden = true;
+  els.accountName.hidden = true;
+  els.accountName.textContent = "";
+  els.logoutBtn.hidden = true;
+  els.progressCard.hidden = true;
+  els.ingestVideoList.replaceChildren();
+  els.playlistUrl.value = "";
+  els.forceIngest.checked = false;
+  els.ingestBtn.disabled = false;
+  showUrlError("");
+  els.authForm.reset();
+  els.authGate.hidden = false;
+  els.authForm.hidden = false;
+  els.sessionNotice.textContent = notice;
+  els.sessionNotice.hidden = !notice;
+  setAuthMode("login");
+}
+
+async function openWorkspace(user) {
+  state.sessionRevision += 1;
+  state.username = user.username;
+  els.authForm.reset();
+  els.authGate.hidden = true;
+  els.main.hidden = false;
+  els.skipWorkspace.hidden = false;
+  els.accountName.textContent = user.username;
+  els.accountName.hidden = false;
+  els.logoutBtn.hidden = false;
+  await loadPlaylists();
+}
+
+async function restoreSession() {
+  try {
+    const user = await fetchJson("/api/auth/me", { cache: "no-store" });
+    await openWorkspace(user);
+  } catch (err) {
+    showSignIn(err.status === 401 ? "" : "Couldn’t check your session. Please try signing in.");
+  }
+}
+
+async function handleAuth(event) {
+  event.preventDefault();
+  const mode = state.authMode;
+  els.authSubmit.disabled = true;
+  els.authSwitch.disabled = true;
+  els.authError.hidden = true;
+  try {
+    const user = await fetchJson(`/api/auth/${mode}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: els.authUsername.value.trim(),
+        password: els.authPassword.value,
+      }),
+    });
+    await openWorkspace(user);
+    els.main.focus();
+  } catch (err) {
+    els.authError.textContent = err.message;
+    els.authError.hidden = false;
+  } finally {
+    els.authSubmit.disabled = false;
+    els.authSwitch.disabled = false;
+  }
+}
+
+async function handleLogout() {
+  els.logoutBtn.disabled = true;
+  try {
+    await fetchJson("/api/auth/logout", { method: "POST" });
+    showSignIn();
+    els.authUsername.focus();
+  } catch (err) {
+    if (state.username) showUrlError(`Couldn’t sign out: ${err.message}`);
+  } finally {
+    els.logoutBtn.disabled = false;
+  }
 }
 
 async function checkHealth() {
   try {
     const data = await fetchJson("/api/health");
-    const allKeys = Object.values(data.keys_configured || {}).every(Boolean);
+    const keys = Object.values(data.keys_configured || {});
+    const allKeys = keys.length > 0 && keys.every(Boolean);
     els.healthStatus.className = `health-pill ${allKeys ? "is-ok" : "is-error"}`;
     const span = els.healthStatus.querySelector("span:last-child");
-    span.textContent = allKeys ? `Ready · ${data.groq_model}` : "Missing API keys";
+    span.textContent = allKeys ? "Ready" : "Caption tools not configured";
   } catch (err) {
     els.healthStatus.className = "health-pill is-error";
-    els.healthStatus.querySelector("span:last-child").textContent = "Backend unreachable";
+    els.healthStatus.querySelector("span:last-child").textContent = "Service unavailable";
   }
 }
 
 async function loadPlaylists(selectPlaylistId = null) {
+  const revision = state.sessionRevision;
+  if (!state.username) return;
   try {
     const playlists = await fetchJson("/api/playlists");
+    if (revision !== state.sessionRevision) return;
     state.playlists = playlists;
-    renderPlaylistDropdown(selectPlaylistId);
+    await renderPlaylistDropdown(selectPlaylistId);
   } catch (err) {
-    showUrlError(err.message);
+    if (revision === state.sessionRevision) showUrlError(err.message);
   }
 }
 
@@ -146,16 +302,15 @@ function renderPlaylistDropdown(preferredId = null) {
   if (!state.playlists.length) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "No indexed playlists yet";
+    opt.textContent = "Nothing saved yet";
     els.playlistSelect.append(opt);
-    setActivePlaylist("");
-    return;
+    return setActivePlaylist("");
   }
 
   for (const pl of state.playlists) {
     const opt = document.createElement("option");
     opt.value = pl.playlist_id;
-    opt.textContent = `${pl.playlist_title} (${pl.video_count} videos, ${pl.chunk_count} chunks)`;
+    opt.textContent = `${pl.playlist_title} · ${pl.video_count} video${pl.video_count === 1 ? "" : "s"}`;
     els.playlistSelect.append(opt);
   }
 
@@ -167,30 +322,52 @@ function renderPlaylistDropdown(preferredId = null) {
         : state.playlists[0].playlist_id;
 
   els.playlistSelect.value = targetId;
-  setActivePlaylist(targetId);
+  return setActivePlaylist(targetId);
+}
+
+function canAsk() {
+  if (!state.username || state.videosLoading || !state.activePlaylistId) return false;
+  const videoId = els.videoFilter.value;
+  return state.videos.some((video) => (!videoId || video.video_id === videoId) && video.chunk_count > 0);
+}
+
+function refreshChatControls() {
+  const enabled = canAsk();
+  els.chatInput.disabled = !enabled;
+  els.chatSendBtn.disabled = !enabled || state.isBusy;
+  document.querySelectorAll(".sample-chip").forEach((chip) => { chip.disabled = !enabled; });
+  els.emptyTitle.textContent = enabled
+    ? "What would you like to know?"
+    : state.videosLoading
+      ? "Checking available captions…"
+      : state.activePlaylistId
+        ? "Nothing to ask yet. You can still watch these videos."
+        : "Add or select a video or playlist to ask questions.";
 }
 
 async function setActivePlaylist(playlistId) {
+  if (playlistId !== state.activePlaylistId) clearChat();
+  const revision = ++state.playlistRevision;
   state.activePlaylistId = playlistId;
-  const hasPlaylist = Boolean(playlistId);
-  els.deletePlaylistBtn.disabled = !hasPlaylist;
-  els.chatInput.disabled = !hasPlaylist;
-  els.chatSendBtn.disabled = !hasPlaylist || state.isBusy;
-  els.videoFilter.disabled = !hasPlaylist;
+  state.videosLoading = Boolean(playlistId);
+  state.videos = [];
+  els.deletePlaylistBtn.disabled = !playlistId;
+  els.videoFilter.disabled = true;
+  renderVideos();
 
-  if (!hasPlaylist) {
-    state.videos = [];
-    renderVideos();
-    return;
-  }
+  if (!playlistId) return;
 
   try {
     const videos = await fetchJson(`/api/playlists/${encodeURIComponent(playlistId)}/videos`);
+    if (revision !== state.playlistRevision) return;
     state.videos = videos;
-    renderVideos();
   } catch (err) {
-    state.videos = [];
-    renderVideos();
+    if (revision === state.playlistRevision) showUrlError(err.message);
+  } finally {
+    if (revision === state.playlistRevision) {
+      state.videosLoading = false;
+      renderVideos();
+    }
   }
 }
 
@@ -207,18 +384,24 @@ function renderVideos() {
   if (!state.videos.length) {
     const li = document.createElement("li");
     li.className = "video-empty muted";
-    li.textContent = state.activePlaylistId
-      ? "No indexed transcripts found for this playlist."
-      : "No playlist selected.";
+    li.textContent = state.videosLoading
+      ? "Loading videos…"
+      : state.activePlaylistId
+        ? "No videos loaded for this item."
+        : "No video or playlist selected.";
     els.videosList.append(li);
+    els.videoFilter.disabled = true;
+    refreshChatControls();
     return;
   }
 
   for (const vid of state.videos) {
-    const opt = document.createElement("option");
-    opt.value = vid.video_id;
-    opt.textContent = vid.video_title;
-    els.videoFilter.append(opt);
+    if (vid.chunk_count > 0) {
+      const opt = document.createElement("option");
+      opt.value = vid.video_id;
+      opt.textContent = vid.video_title;
+      els.videoFilter.append(opt);
+    }
 
     const li = document.createElement("li");
     const btn = document.createElement("button");
@@ -251,7 +434,14 @@ function renderVideos() {
     if (vid.channel) metaParts.push(vid.channel);
     if (vid.duration != null) metaParts.push(formatTime(vid.duration));
     if (vid.language) metaParts.push(vid.language);
-    metaParts.push(`${vid.chunk_count} chunks`);
+    const captions = vid.chunk_count > 0
+      ? "Captions ready"
+      : vid.transcript_status === "pending"
+        ? "Checking captions"
+        : vid.transcript_status === "error"
+          ? "Captions couldn’t be prepared"
+          : "Watch only · No captions available";
+    metaParts.push(captions);
 
     const metaEl = document.createElement("span");
     metaEl.className = "video-info-meta";
@@ -262,6 +452,8 @@ function renderVideos() {
     li.append(btn);
     els.videosList.append(li);
   }
+  els.videoFilter.disabled = els.videoFilter.options.length < 2;
+  refreshChatControls();
 }
 
 function showUrlError(msg) {
@@ -279,11 +471,14 @@ async function handleIngestSubmit(event) {
   showUrlError("");
 
   const url = els.playlistUrl.value.trim();
-  if (!url) {
-    showUrlError("Please enter a YouTube playlist or video URL.");
+  const parsed = parseYouTubeLink(url);
+  if (!parsed || !state.username) {
+    showUrlError("Please enter a valid YouTube video or playlist link.");
     return;
   }
 
+  if (parsed.videoId) playVideoAt(parsed.videoId);
+  const revision = state.sessionRevision;
   els.ingestBtn.disabled = true;
   try {
     const data = await fetchJson("/api/playlists/ingest", {
@@ -294,10 +489,12 @@ async function handleIngestSubmit(event) {
         force: els.forceIngest.checked,
       }),
     });
+    if (revision !== state.sessionRevision) return;
     state.activeJobId = data.job_id;
     startPollingJob(data.job_id, data.playlist_id);
   } catch (err) {
-    showUrlError(err.message);
+    if (revision !== state.sessionRevision) return;
+    showUrlError(parsed.videoId ? "Couldn’t save the video. You can still watch it in the player." : err.message);
     els.ingestBtn.disabled = false;
   }
 }
@@ -310,24 +507,25 @@ function startPollingJob(jobId, playlistId) {
   els.progressCard.hidden = false;
   els.ingestWarning.hidden = true;
   els.ingestError.hidden = true;
-  els.statusLabel.textContent = "Starting ingestion…";
+  els.statusLabel.textContent = "Getting your videos…";
+  els.ingestVideoList.replaceChildren();
   els.ingestCounts.textContent = "0 / 0";
   els.progressBar.value = 0;
 
   const poll = async () => {
     try {
       const job = await fetchJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (jobId !== state.activeJobId) return;
       renderJobProgress(job);
 
       if (job.status === "queued" || job.status === "running") {
         state.pollTimer = setTimeout(poll, 1200);
       } else {
         els.ingestBtn.disabled = false;
-        if (job.status === "done") {
-          await loadPlaylists(playlistId);
-        }
+        await loadPlaylists(playlistId);
       }
     } catch (err) {
+      if (jobId !== state.activeJobId) return;
       els.ingestError.hidden = false;
       els.ingestError.textContent = err.message;
       els.ingestBtn.disabled = false;
@@ -343,32 +541,42 @@ function renderJobProgress(job) {
   const pct = total > 0 ? Math.round((processed / total) * 100) : 0;
 
   els.progressBar.value = job.status === "done" ? 100 : pct;
-  els.ingestCounts.textContent = `${processed} / ${total} (${job.indexed} indexed)`;
-
+  els.ingestCounts.textContent = total ? `${processed} of ${total} checked` : "";
+  const labels = { queued: "Getting your videos…", running: "Checking captions…", done: "Finished checking captions", failed: "Couldn’t prepare the captions" };
   const titlePart = job.playlist_title ? ` · ${job.playlist_title}` : "";
-  els.statusLabel.textContent = `Status: ${job.status}${titlePart}`;
+  els.statusLabel.textContent = `${labels[job.status] || "Checking captions…"}${titlePart}`;
 
   if (job.error) {
     els.ingestError.hidden = false;
-    els.ingestError.textContent = job.error;
+    els.ingestError.textContent = "Something went wrong while checking this link. You can try again or watch the video if it’s already in the player.";
   }
 
-  if (job.skipped && job.skipped.length > 0) {
-    els.ingestWarning.hidden = false;
-    els.ingestWarning.textContent =
-      `Skipped ${job.skipped.length} video${job.skipped.length === 1 ? "" : "s"} ` +
-      `(no transcript available or private/unavailable).`;
+  const videos = job.videos || [];
+  const skipped = videos.filter((v) => ["skipped", "failed"].includes(v.status));
+  els.ingestWarning.hidden = skipped.length === 0;
+  if (skipped.length) {
+    els.ingestWarning.textContent = skipped.length === 1
+      ? "One video has no captions ready for questions. You can still try playing it."
+      : `${skipped.length} videos have no captions ready for questions. You can still try playing them.`;
   }
 
+  const labelsByVideo = {
+    pending: "Waiting to check captions", processing: "Checking captions…", indexed: "Captions ready",
+    skipped: "Captions unavailable", failed: "Captions couldn’t be prepared",
+  };
   els.ingestVideoList.replaceChildren();
-  for (const v of job.videos || []) {
+  for (const video of videos) {
     const li = document.createElement("li");
-    const extra = v.reason
-      ? ` — ${v.reason}`
-      : v.chunks_count
-        ? ` (${v.chunks_count} chunks, ${v.language || ""})`
-        : "";
-    li.textContent = `[${v.status}] ${v.title}${extra}`;
+    li.textContent = `${video.title} · ${labelsByVideo[video.status] || "Checking captions…"}`;
+    if (validVideoId(video.video_id)) {
+      const play = document.createElement("button");
+      play.type = "button";
+      play.className = "btn btn-secondary btn-sm progress-play";
+      play.textContent = "Play";
+      play.setAttribute("aria-label", `Play ${video.title}`);
+      play.addEventListener("click", () => playVideoAt(video.video_id, 0, video.title));
+      li.append(" ", play);
+    }
     els.ingestVideoList.append(li);
   }
 }
@@ -557,15 +765,11 @@ function appendMessage(role, content, options = {}) {
         playVideoAt(src.video_id, src.start_seconds, src.video_title);
       });
 
-      const scoreSpan = document.createElement("span");
-      scoreSpan.className = "muted";
-      scoreSpan.textContent = `score ${src.score.toFixed(2)}`;
-
       const snippetP = document.createElement("p");
       snippetP.style.margin = "0.2rem 0 0";
       snippetP.textContent = src.text_snippet;
 
-      head.append(labelBtn, scoreSpan);
+      head.append(labelBtn);
       item.append(head, snippetP);
       list.append(item);
     }
@@ -582,13 +786,14 @@ function appendMessage(role, content, options = {}) {
 
 async function handleChatSubmit(event) {
   event.preventDefault();
-  if (state.isBusy || !state.activePlaylistId) return;
+  if (state.isBusy || !canAsk()) return;
 
   const question = els.chatInput.value.trim();
   if (!question) return;
 
   state.isBusy = true;
-  els.chatSendBtn.disabled = true;
+  const revision = state.chatRevision;
+  refreshChatControls();
   els.chatInput.value = "";
 
   appendMessage("user", question);
@@ -608,6 +813,7 @@ async function handleChatSubmit(event) {
       }),
     });
 
+    if (revision !== state.chatRevision) return;
     loadingMsg.remove();
     appendMessage("assistant", response.answer, {
       sources: response.sources,
@@ -619,28 +825,40 @@ async function handleChatSubmit(event) {
       { role: "assistant", content: response.answer }
     );
   } catch (err) {
-    loadingMsg.remove();
-    appendMessage("assistant", `Error: ${err.message}`, { found: false });
+    if (revision === state.chatRevision) {
+      loadingMsg.remove();
+      appendMessage("assistant", `Couldn’t answer: ${err.message}`, { found: false });
+    }
   } finally {
-    state.isBusy = false;
-    els.chatSendBtn.disabled = !state.activePlaylistId;
-    els.chatInput.focus();
+    if (revision === state.chatRevision) {
+      state.isBusy = false;
+      refreshChatControls();
+      els.chatInput.focus();
+    }
   }
 }
 
 function clearChat() {
+  state.chatRevision += 1;
+  state.isBusy = false;
   state.history = [];
+  els.chatInput.value = "";
   els.chatMessages.replaceChildren(els.chatEmptyState);
   els.chatEmptyState.hidden = false;
+  refreshChatControls();
 }
 
+els.authForm.addEventListener("submit", handleAuth);
+els.authSwitch.addEventListener("click", () => setAuthMode(state.authMode === "login" ? "signup" : "login"));
+els.logoutBtn.addEventListener("click", handleLogout);
 els.ingestForm.addEventListener("submit", handleIngestSubmit);
+els.videoFilter.addEventListener("change", clearChat);
 els.playlistSelect.addEventListener("change", (e) => {
-  clearChat();
   setActivePlaylist(e.target.value);
 });
 els.deletePlaylistBtn.addEventListener("click", () => {
   if (state.activePlaylistId) {
+    els.deleteDialog.returnValue = "";
     els.deleteDialog.showModal();
   }
 });
@@ -666,11 +884,20 @@ els.chatInput.addEventListener("keydown", (e) => {
 });
 document.querySelectorAll(".sample-chip").forEach((chip) => {
   chip.addEventListener("click", () => {
-    if (!state.activePlaylistId) return;
+    if (!canAsk()) return;
     els.chatInput.value = chip.dataset.prompt || "";
     els.chatForm.requestSubmit();
   });
 });
 
+window.addEventListener("pageshow", (event) => {
+  if (!event.persisted) return;
+  showSignIn();
+  els.authForm.hidden = true;
+  els.sessionNotice.textContent = "Checking your session…";
+  els.sessionNotice.hidden = false;
+  restoreSession();
+});
+
 checkHealth();
-loadPlaylists();
+restoreSession();

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    MatchAny,
     MatchValue,
     PayloadSchemaType,
     PointStruct,
@@ -47,13 +49,29 @@ class RetrievedChunk:
     score: float
 
 
-def deterministic_point_id(video_id: str, chunk_index: int) -> str:
-    """Return a deterministic UUID5 point ID for idempotent upserts."""
-    return str(uuid.uuid5(PLAYTUBE_UUID_NAMESPACE, f"{video_id}:{chunk_index}"))
+def _tenant_condition(tenant_id: str) -> FieldCondition:
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("tenant_id must be a nonempty string.")
+    return FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id))
+
+
+def deterministic_point_id(
+    video_id: str, chunk_index: int, *, playlist_id: str, tenant_id: str
+) -> str:
+    """Give each tenant's playlist its own idempotent copy of a video chunk."""
+    _tenant_condition(tenant_id)
+    key = json.dumps(
+        [tenant_id, playlist_id, video_id, chunk_index], separators=(",", ":")
+    )
+    return str(uuid.uuid5(PLAYTUBE_UUID_NAMESPACE, key))
 
 
 def _extract_vector_size(collection_info: Any) -> int | None:
-    vectors = getattr(getattr(getattr(collection_info, "config", None), "params", None), "vectors", None)
+    vectors = getattr(
+        getattr(getattr(collection_info, "config", None), "params", None),
+        "vectors",
+        None,
+    )
     if vectors is None:
         return None
     if hasattr(vectors, "size"):
@@ -123,7 +141,7 @@ class QdrantVectorStore:
             ) from exc
 
     def _ensure_payload_indexes(self, existing_schema: dict[str, Any]) -> None:
-        for field_name in ("playlist_id", "video_id"):
+        for field_name in ("tenant_id", "playlist_id", "video_id"):
             if field_name not in existing_schema:
                 self._client.create_payload_index(
                     collection_name=self.collection_name,
@@ -131,12 +149,18 @@ class QdrantVectorStore:
                     field_schema=PayloadSchemaType.KEYWORD,
                 )
 
-    def is_video_indexed(self, playlist_id: str, video_id: str) -> bool:
-        """Return True if at least one chunk for (playlist_id, video_id) exists."""
+    def is_video_indexed(
+        self, playlist_id: str, video_id: str, *, tenant_id: str
+    ) -> bool:
+        """Check for existing chunks within a tenant and playlist."""
+        tenant = _tenant_condition(tenant_id)
         try:
             flt = Filter(
                 must=[
-                    FieldCondition(key="playlist_id", match=MatchValue(value=playlist_id)),
+                    tenant,
+                    FieldCondition(
+                        key="playlist_id", match=MatchValue(value=playlist_id)
+                    ),
                     FieldCondition(key="video_id", match=MatchValue(value=video_id)),
                 ]
             )
@@ -149,11 +173,20 @@ class QdrantVectorStore:
         except Exception as exc:
             raise VectorStoreError(f"Failed checking indexed status: {exc}") from exc
 
-    def delete_video_chunks(self, video_id: str) -> None:
-        """Remove existing chunks for a video before force re-indexing."""
+    def delete_video_chunks(
+        self, video_id: str, *, playlist_id: str, tenant_id: str
+    ) -> None:
+        """Remove chunks only for the specified workspace, playlist, and video."""
+        tenant = _tenant_condition(tenant_id)
         try:
             flt = Filter(
-                must=[FieldCondition(key="video_id", match=MatchValue(value=video_id))]
+                must=[
+                    tenant,
+                    FieldCondition(
+                        key="playlist_id", match=MatchValue(value=playlist_id)
+                    ),
+                    FieldCondition(key="video_id", match=MatchValue(value=video_id)),
+                ]
             )
             self._client.delete(
                 collection_name=self.collection_name,
@@ -161,15 +194,20 @@ class QdrantVectorStore:
                 wait=True,
             )
         except Exception as exc:
-            raise VectorStoreError(f"Failed deleting chunks for video {video_id}: {exc}") from exc
+            raise VectorStoreError(
+                f"Failed deleting chunks for video {video_id}: {exc}"
+            ) from exc
 
     def upsert_chunks(
         self,
         records: list[dict[str, Any]],
         vectors: list[list[float]],
         batch_size: int = 100,
+        *,
+        tenant_id: str,
     ) -> int:
         """Upsert chunk payloads and vectors with deterministic UUID5 point IDs."""
+        _tenant_condition(tenant_id)
         if len(records) != len(vectors):
             raise ValueError("records and vectors must have the same length.")
         if not records:
@@ -180,8 +218,16 @@ class QdrantVectorStore:
             point_id = deterministic_point_id(
                 video_id=str(payload["video_id"]),
                 chunk_index=int(payload["chunk_index"]),
+                playlist_id=str(payload["playlist_id"]),
+                tenant_id=tenant_id,
             )
-            points.append(PointStruct(id=point_id, vector=vector, payload=payload))
+            points.append(
+                PointStruct(
+                    id=point_id,
+                    vector=vector,
+                    payload={**payload, "tenant_id": tenant_id},
+                )
+            )
 
         try:
             for i in range(0, len(points), batch_size):
@@ -192,7 +238,9 @@ class QdrantVectorStore:
                 )
             return len(points)
         except Exception as exc:
-            raise VectorStoreError(f"Failed upserting chunks into Qdrant: {exc}") from exc
+            raise VectorStoreError(
+                f"Failed upserting chunks into Qdrant: {exc}"
+            ) from exc
 
     def search(
         self,
@@ -200,14 +248,26 @@ class QdrantVectorStore:
         playlist_id: str,
         video_id: str | None = None,
         top_k: int = 6,
+        *,
+        tenant_id: str,
+        ready_video_ids: set[str] | None = None,
     ) -> list[RetrievedChunk]:
         """Run filtered cosine similarity search in Qdrant."""
         must_conditions = [
-            FieldCondition(key="playlist_id", match=MatchValue(value=playlist_id))
+            _tenant_condition(tenant_id),
+            FieldCondition(key="playlist_id", match=MatchValue(value=playlist_id)),
         ]
         if video_id:
             must_conditions.append(
                 FieldCondition(key="video_id", match=MatchValue(value=video_id))
+            )
+        if ready_video_ids is not None:
+            if not ready_video_ids:
+                return []
+            must_conditions.append(
+                FieldCondition(
+                    key="video_id", match=MatchAny(any=sorted(ready_video_ids))
+                )
             )
         flt = Filter(must=must_conditions)
 
@@ -260,7 +320,7 @@ class QdrantVectorStore:
 
     def _scroll_all(
         self,
-        scroll_filter: Filter | None,
+        scroll_filter: Filter,
         with_payload: list[str],
         page_size: int = 500,
     ) -> list[dict[str, Any]]:
@@ -286,10 +346,10 @@ class QdrantVectorStore:
             raise VectorStoreError(f"Failed scrolling Qdrant records: {exc}") from exc
         return payloads
 
-    def list_playlists(self) -> list[PlaylistSummary]:
+    def list_playlists(self, *, tenant_id: str) -> list[PlaylistSummary]:
         """List all indexed playlists with video and chunk counts."""
         rows = self._scroll_all(
-            scroll_filter=None,
+            scroll_filter=Filter(must=[_tenant_condition(tenant_id)]),
             with_payload=["playlist_id", "playlist_title", "video_id", "thumbnail"],
         )
         grouped: dict[str, dict[str, Any]] = {}
@@ -325,10 +385,15 @@ class QdrantVectorStore:
         summaries.sort(key=lambda s: s.playlist_title.lower())
         return summaries
 
-    def list_playlist_videos(self, playlist_id: str) -> list[PlaylistVideo]:
+    def list_playlist_videos(
+        self, playlist_id: str, *, tenant_id: str
+    ) -> list[PlaylistVideo]:
         """List all indexed videos belonging to a playlist."""
         flt = Filter(
-            must=[FieldCondition(key="playlist_id", match=MatchValue(value=playlist_id))]
+            must=[
+                _tenant_condition(tenant_id),
+                FieldCondition(key="playlist_id", match=MatchValue(value=playlist_id)),
+            ]
         )
         rows = self._scroll_all(
             scroll_filter=flt,
@@ -370,7 +435,9 @@ class QdrantVectorStore:
                 video_id=vid,
                 video_title=data["video_title"],
                 channel=data["channel"],
-                duration=float(data["duration"]) if data["duration"] is not None else None,
+                duration=float(data["duration"])
+                if data["duration"] is not None
+                else None,
                 language=data["language"],
                 chunk_count=data["chunk_count"],
                 video_url=data["video_url"],
@@ -379,10 +446,13 @@ class QdrantVectorStore:
             for vid, data in grouped.items()
         ]
 
-    def delete_playlist(self, playlist_id: str) -> bool:
+    def delete_playlist(self, playlist_id: str, *, tenant_id: str) -> bool:
         """Delete all vectors belonging to playlist_id. Returns True if any existed."""
         flt = Filter(
-            must=[FieldCondition(key="playlist_id", match=MatchValue(value=playlist_id))]
+            must=[
+                _tenant_condition(tenant_id),
+                FieldCondition(key="playlist_id", match=MatchValue(value=playlist_id)),
+            ]
         )
         try:
             count_resp = self._client.count(

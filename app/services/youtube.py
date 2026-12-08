@@ -459,7 +459,7 @@ def _fetch_transcript_via_ytdlp(
     try:
         with factory(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- optional extractor fallback
         logger.debug("yt-dlp fallback info extraction failed for %s: %s", video_id, exc)
         return None
 
@@ -519,7 +519,7 @@ def _fetch_transcript_via_ytdlp(
                         is_generated=is_generated,
                         segments=segments,
                     )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 -- try the next optional caption track
                 logger.debug(
                     "yt-dlp subtitle track fetch failed (%s, %s, %s): %s",
                     video_id,

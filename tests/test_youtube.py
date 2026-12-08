@@ -22,11 +22,21 @@ class TestParseYouTubeURL:
         assert parsed.kind == "playlist"
         assert parsed.playlist_id == "PLabc123_XYZ"
         assert parsed.video_id is None
-        assert parsed.canonical_url == "https://www.youtube.com/playlist?list=PLabc123_XYZ"
+        assert (
+            parsed.canonical_url == "https://www.youtube.com/playlist?list=PLabc123_XYZ"
+        )
 
-    def test_watch_url_with_list(self) -> None:
+    def test_watch_url_with_list_defaults_to_single_video(self) -> None:
         parsed = parse_youtube_url(
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLxyz999&index=2"
+        )
+        assert parsed.kind == "video"
+        assert parsed.playlist_id == "video:dQw4w9WgXcQ"
+
+    def test_watch_url_can_explicitly_select_list(self) -> None:
+        parsed = parse_youtube_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLxyz999&index=2",
+            prefer_single_video=False,
         )
         assert parsed.kind == "playlist"
         assert parsed.playlist_id == "PLxyz999"
@@ -84,7 +94,10 @@ class TestTranscriptSelectionAndFetch:
         manual_hi = _FakeTranscript("hi", False)
         manual_fr = _FakeTranscript("fr", False)
 
-        assert select_best_transcript([auto_en, auto_hi, manual_en, manual_hi]) is manual_hi
+        assert (
+            select_best_transcript([auto_en, auto_hi, manual_en, manual_hi])
+            is manual_hi
+        )
         assert select_best_transcript([auto_en, auto_hi, manual_en]) is manual_en
         assert select_best_transcript([auto_en, auto_hi, manual_fr]) is auto_hi
         assert select_best_transcript([auto_en, manual_fr]) is auto_en
@@ -155,9 +168,19 @@ class TestListPlaylistVideos:
                 return {
                     "title": "Test Playlist",
                     "entries": [
-                        {"id": "v1", "title": "Intro", "channel": "Ch1", "duration": 120},
+                        {
+                            "id": "v1",
+                            "title": "Intro",
+                            "channel": "Ch1",
+                            "duration": 120,
+                        },
                         {"id": "v2", "title": "[Private video]"},
-                        {"id": "v3", "title": "Deep Dive", "uploader": "Ch1", "duration": 300},
+                        {
+                            "id": "v3",
+                            "title": "Deep Dive",
+                            "uploader": "Ch1",
+                            "duration": 300,
+                        },
                     ],
                 }
 

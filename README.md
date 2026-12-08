@@ -1,130 +1,74 @@
-# PlayTube — YouTube Playlist RAG Analyser
+# PlayTube
 
-PlayTube ingests YouTube playlists or single videos, extracts and chunks their transcripts (English, Hindi Devanagari, and Hinglish), embeds them with Google Gemini into Qdrant Cloud, and answers questions strictly grounded in the transcripts with clickable timestamp citations synced to an embedded YouTube player.
+Watch YouTube videos and playlists in a private workspace. When readable
+captions are available, ask questions about them and jump to timestamps in the
+embedded player. Videos can still be watched when captions cannot be retrieved.
 
-## Architecture
+## Run locally
 
-```mermaid
-flowchart TD
-    UI["Vanilla HTML/CSS/JS UI + YouTube IFrame Player"]
-    API["FastAPI Backend (app/main.py)"]
-    Ingest["Ingestion Manager (Background Job + Workers)"]
-    YT["YouTube Service (yt-dlp + youtube-transcript-api)"]
-    Chunk["Unicode-Safe Chunker (40-60s windows, 10s overlap)"]
-    Embed["Gemini Embeddings (gemini-embedding-001 + L2 Norm)"]
-    Qdrant["Qdrant Cloud (Collection: play_tube)"]
-    Groq["Groq LLM (Query Rewrite + Grounded Answer)"]
+Requires Python 3.12+, `uv`, and your own Qdrant Cloud, Google Gemini, and Groq
+credentials. The project uses its existing Python dependencies and lockfile.
 
-    UI -->|"POST /api/playlists/ingest & Poll /api/jobs/{id}"| API
-    API --> Ingest
-    Ingest --> YT
-    YT --> Chunk
-    Chunk --> Embed
-    Embed -->|"Upsert UUID5 points"| Qdrant
-    UI -->|"POST /api/chat"| API
-    API -->|"Follow-up rewrite"| Groq
-    API -->|"RETRIEVAL_QUERY"| Embed
-    Embed -->|"Filtered Cosine search"| Qdrant
-    Qdrant -->|"Relevant excerpts"| Groq
-    Groq -->|"Grounded answer + [S1] citations"| UI
-```
-
-## Setup
-
-### 1. Create External Accounts & Keys
-
-1. **Qdrant Cloud**:
-   - Create a free-tier cluster named `PLAY_TUBE` in the [Qdrant Cloud](https://cloud.qdrant.io/) dashboard.
-   - Copy the cluster **URL** (`QDRANT_URL`) and generate an **API key** (`QDRANT_API_KEY`).
-   - PlayTube automatically verifies/creates the `play_tube` collection (Cosine distance, vector size = `EMBED_DIM`) and keyword payload indexes (`playlist_id`, `video_id`) on startup and ingestion.
-2. **Google Gemini API Key**:
-   - Generate a key in [Google AI Studio](https://aistudio.google.com/apikey).
-   - Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`, both are accepted) in `.env`.
-3. **Groq API Key**:
-   - Generate a key in the [Groq Console](https://console.groq.com/keys).
-   - Set `GROQ_API_KEY` in `.env`.
-
-### 2. Install Dependencies
-
-Managed with `uv` (Python 3.12+):
-
-```bash
-uv add google-genai qdrant-client groq yt-dlp youtube-transcript-api pydantic-settings fastapi "uvicorn[standard]"
-uv add --dev pytest httpx ruff
-```
-
-### 3. Configure `.env`
-
-Copy `.env.example` to `.env` and fill in your credentials:
-
-```bash
-cp .env.example .env
-```
-
-Environment variables:
-
-- `GROQ_API_KEY` (required)
-- `GROQ_MODEL` (default `llama-3.3-70b-versatile`)
-- `GEMINI_API_KEY` or `GOOGLE_API_KEY` (required)
-- `GEMINI_EMBED_MODEL` (default `gemini-embedding-001`)
-- `EMBED_DIM` (default `768`, up to `3072`; vectors < 3072 are L2-normalized automatically)
-- `QDRANT_URL` (required)
-- `QDRANT_API_KEY` (required)
-- `QDRANT_COLLECTION` (default `play_tube`)
-- `MAX_PLAYLIST_VIDEOS` (default `50`)
-- `INGEST_CONCURRENCY` (default `3`)
-- `RELEVANCE_THRESHOLD` (default `0.35`)
-
-The server fails fast at startup if any required credential is missing.
-
-## Running the App
-
-```bash
+```sh
+uv sync --locked
+cp -n .env.example .env
+# Set your provider credentials in .env, without committing the file.
 uv run uvicorn app.main:app --reload
 ```
 
-Open <http://127.0.0.1:8000> in your browser.
+Open <http://127.0.0.1:8000>, choose **Open workspace**, and create an account.
+The landing page is at `/` and the workspace is at `/workspace`. Paste a video
+or playlist link to start. A watch URL that includes a playlist still adds the
+individual video; use a `/playlist?list=…` link to add the whole playlist.
 
-## Running Tests & Linting
+Provider settings: `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `GROQ_API_KEY`,
+`QDRANT_URL`, and `QDRANT_API_KEY` are required. Other settings, including model
+names, Qdrant collection and embedding size, are in `.env.example`.
 
-```bash
+## How private workspaces work
+
+- Each account has one private workspace. A server-issued, expiring session
+  identifies it; request bodies cannot choose or override the workspace.
+- SQLite persists accounts, hashed passwords, session digests, and the separate
+  video catalog. Playlist/video listing, deletion, and job polling are scoped to
+  the signed-in workspace. Background job progress is in memory.
+- Qdrant stores transcript chunks. A required workspace filter scopes reads and
+  deletes. Point IDs include workspace, playlist, video, and chunk index, so
+  adding the same video to two playlists or accounts won't overwrite either one.
+- When captions are unavailable, PlayTube stores the video as watch-only and
+  doesn't generate an answer from it. If YouTube blocks embedding or the video
+  itself is unavailable, use **Watch on YouTube**. No audio transcription is
+  attempted. Gemini embeds readable captions; Groq answers using those captions.
+
+### Existing single-workspace data
+
+Legacy vectors without a workspace are deliberately excluded and left untouched.
+Create your account and re-add videos/playlists to populate it. If you prefer a
+completely separate collection, set `QDRANT_COLLECTION=play_tube_v2` before adding
+anything. Don't automatically assign old vectors to the first user. Use the same
+`EMBED_DIM` as the collection, or start with a fresh collection when changing it.
+Back up the SQLite database and retain it alongside the matching Qdrant collection.
+
+### Deployment limits
+
+Run **one app worker** and store `WORKSPACE_DB_PATH` on a private persistent
+volume with backups; mapped jobs and update locks are process-local. Use HTTPS
+and `SESSION_SECURE=true`; preserve the public origin through your trusted
+reverse proxy. Keep provider keys server-side. Set `ALLOW_SIGNUP=false` after
+creating accounts if you want private access only. Before publicly opening
+signup, add rate limits for login, signup, and ingestion at your proxy and add
+per-workspace quotas. Teams, invites, and password recovery are not implemented.
+
+## Test
+
+```sh
 uv run pytest
 uv run ruff check .
+node --check static/app.js
 ```
 
-All unit tests mock YouTube, Gemini, Qdrant, and Groq—no live network calls are made during tests.
-
-## Design Decisions
-
-- **API Key Alias (`GEMINI_API_KEY` / `GOOGLE_API_KEY`)**: Both env var names map to `Settings.gemini_api_key` so existing Google SDK setups work without duplication.
-- **Unicode-Safe Chunking**: Word counts use `str.split()` instead of `\w+` regexes so Devanagari matras and combining marks are never split into artificial tokens.
-- **Idempotent Upserts**: Each chunk uses `uuid5(NAMESPACE, f"{video_id}:{chunk_index}")` as its Qdrant point ID; re-ingesting skips already-indexed videos unless `force=true` (which deletes stale chunks for that video first).
-- **Strict Grounding & Thresholding**: If no retrieved chunk meets `RELEVANCE_THRESHOLD`, PlayTube returns a "not found in this playlist" message in the question's language/script without invoking Groq.
-- **XSS-Safe UI**: Model responses are parsed into DOM elements (`textContent`, `<strong>`, `<ul>`, `<ol>`, and `<button>` citation chips) with zero `innerHTML` injection.
-
-## Known Limitations
-
-- **In-Memory Job State**: Ingestion job progress (`GET /api/jobs/{job_id}`) lives in process memory; restarting the server clears historical job progress (vectors remain persisted in Qdrant).
-- **YouTube Transcript Availability**: Videos with captions disabled, private/deleted videos, or age/bot restrictions are skipped and reported in the job summary rather than transcribed via audio STT.
-- **Free-Tier Rate Limits**: Large playlists (up to `MAX_PLAYLIST_VIDEOS=50`) may hit YouTube IP rate limits or Gemini free-tier RPM limits; exponential backoff handles transient 429s automatically.
-- **No Auth / Single-Tenant**: Designed for local/single-team use without user authentication; CORS is disabled by default.
-
-## How to Test Manually
-
-Start the server (`uv run uvicorn app.main:app --reload`) and open `http://127.0.0.1:8000`:
-
-1. **English Playlist** (e.g., an English Python/AI tutorial playlist):
-   - Paste the playlist URL and click **Index playlist**.
-   - Verify the progress bar updates and the playlist appears in the **Indexed playlist** dropdown.
-   - Ask: *"Summarize the main concepts covered in this playlist."*
-   - Verify the answer is in English with `[S1]` citation chips; click one and confirm the embedded player jumps to that exact video and second.
-   - Re-index the same URL (without `force`) and confirm videos are skipped as already indexed and chunk counts do not duplicate.
-2. **Hindi (Devanagari) Playlist** (e.g., a Hindi coding or educational playlist with `hi` captions):
-   - Index the playlist and check the language badge (`hi`) in **Playlist Videos**.
-   - Ask in Devanagari: *"इस प्लेलिस्ट में मुख्य विषय क्या समझाए गए हैं?"*
-   - Verify Devanagari renders cleanly (`Noto Sans Devanagari`) and the answer replies in Hindi Devanagari with working timestamp citations.
-3. **Hinglish Playlist** (e.g., an Indian tech/finance playlist spoken in Hinglish):
-   - Index the playlist.
-   - Ask in Hinglish: *"Is playlist mein sabse important point kya bataya gaya hai?"*
-   - Verify the reply is in Hinglish (Latin script) grounded in the transcript with clickable timestamps.
-   - Ask an out-of-scope question (e.g., *"What is the recipe for chocolate cake?"*) and confirm an honest not-found response is returned without hallucination.
+Tests use temporary SQLite, in-memory Qdrant, and mocked YouTube, Gemini, and
+Groq. For a live check with your credentials, try a public video with captions
+and one without. In the first, ask a question and click a timestamp. In the second,
+verify the player still loads and the app explains why chat is unavailable. Try
+a second account in a private window: it should start with an empty library.

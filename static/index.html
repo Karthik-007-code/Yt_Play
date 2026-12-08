@@ -5,53 +5,79 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#000000">
-  <title>PlayTube — YouTube Playlist RAG Analyser</title>
+  <title>PlayTube — Your video workspace</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="./static/style.css">
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 
 <body>
-  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+  <a href="#main-content" id="skip-workspace" class="skip-link visually-hidden" hidden>Skip to main content</a>
 
   <header class="site-header">
     <div class="header-inner">
-      <div class="brand">
+      <a class="brand" href="/" aria-label="PlayTube home">
         <span class="brand-mark" aria-hidden="true">▶</span>
         <div>
-          <h1>PlayTube</h1>
+          <span class="brand-name">PlayTube</span>
           <p class="brand-subtitle">Ask questions across YouTube playlists in English, हिंदी, or Hinglish</p>
         </div>
-      </div>
-      <div class="health-pill" id="health-status" aria-live="polite">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span>Checking backend…</span>
+      </a>
+      <div class="header-actions">
+        <span id="account-name" class="account-name" hidden></span>
+        <button id="logout-btn" type="button" class="btn btn-secondary btn-sm" hidden>Sign out</button>
+        <div class="health-pill" id="health-status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>Checking service…</span>
+        </div>
       </div>
     </div>
   </header>
 
-  <main id="main-content" class="workspace" tabindex="-1">
-    <section class="chat-column" aria-label="Playlist indexing and Q&amp;A">
+  <main id="auth-gate" class="auth-gate">
+    <section class="card auth-card" aria-labelledby="auth-heading">
+      <p class="auth-eyebrow">PRIVATE WORKSPACE</p>
+      <h1 id="auth-heading">Sign in to PlayTube</h1>
+      <p id="auth-description" class="muted">Your saved videos and playlists are only visible to you.</p>
+      <p id="session-notice" class="field-hint" role="status">Checking your session…</p>
+      <form id="auth-form" hidden>
+        <div class="field-group">
+          <label for="auth-username">Username</label>
+          <input id="auth-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+        </div>
+        <div class="field-group">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="128" aria-describedby="auth-password-help" required>
+          <small id="auth-password-help" class="field-hint" hidden>Use at least 12 characters.</small>
+        </div>
+        <p id="auth-error" class="field-error" role="alert" hidden></p>
+        <button id="auth-submit" type="submit" class="btn btn-primary">Sign in</button>
+        <button id="auth-switch" type="button" class="btn btn-secondary">Create an account</button>
+      </form>
+    </section>
+  </main>
+
+  <main id="main-content" class="workspace" tabindex="-1" hidden>
+    <section class="chat-column" aria-label="Save videos and ask questions">
       <section class="card ingest-card" aria-labelledby="ingest-heading">
-        <h2 id="ingest-heading">1. Index a Playlist or Video</h2>
+        <h2 id="ingest-heading">1. Add a video or playlist</h2>
         <form id="ingest-form" class="ingest-form" novalidate>
           <div class="field-group">
             <label for="playlist-url">YouTube playlist or video URL</label>
             <div class="url-row">
               <input id="playlist-url" name="url" type="url" placeholder="https://www.youtube.com/playlist?list=..."
                 required aria-describedby="url-help url-error">
-              <button type="submit" id="ingest-btn" class="btn btn-primary">Index playlist</button>
+              <button type="submit" id="ingest-btn" class="btn btn-primary">Add to workspace</button>
             </div>
-            <p id="url-help" class="field-hint">Supports playlist links, watch links with <code>list=</code>, or single
-              video URLs.</p>
+            <p id="url-help" class="field-hint">Paste a YouTube link to watch it here. If captions are available, you can ask questions about what was said.</p>
             <p id="url-error" class="field-error" role="alert" hidden></p>
           </div>
           <label class="checkbox-label" for="force-ingest">
             <input id="force-ingest" type="checkbox">
-            <span>Force re-index already stored videos</span>
+            <span>Refresh captions for videos I’ve already saved</span>
           </label>
         </form>
 
@@ -64,7 +90,7 @@
           <div id="ingest-warning" class="banner banner-warning" role="status" hidden></div>
           <div id="ingest-error" class="banner banner-error" role="alert" hidden></div>
           <details id="ingest-details" class="ingest-details">
-            <summary>Per-video progress</summary>
+            <summary>Video details</summary>
             <ul id="ingest-video-list" class="ingest-video-list"></ul>
           </details>
         </div>
@@ -73,12 +99,12 @@
       <section class="card selector-card" aria-labelledby="playlist-heading">
         <div class="selector-grid">
           <div class="field-group">
-            <label for="playlist-select">Indexed playlist</label>
+            <label for="playlist-select">Saved video or playlist</label>
             <div class="select-row">
               <select id="playlist-select">
-                <option value="">No indexed playlists yet</option>
+                <option value="">Nothing saved yet</option>
               </select>
-              <button type="button" id="delete-playlist-btn" class="btn btn-ghost-danger" disabled>Delete</button>
+              <button type="button" id="delete-playlist-btn" class="btn btn-ghost-danger" disabled>Remove</button>
             </div>
           </div>
 
@@ -100,8 +126,8 @@
 
         <div id="chat-messages" class="chat-messages" aria-live="polite">
           <div id="chat-empty-state" class="empty-state">
-            <p class="empty-title">Select or index a playlist to start asking questions.</p>
-            <p class="muted">Answers are strictly grounded in transcripts with clickable timestamp citations.</p>
+            <p class="empty-title">Add or select a video or playlist to ask questions.</p>
+            <p class="muted">Answers use captions from the selected videos. Click a timestamp to jump to that moment.</p>
             <div class="sample-prompts" aria-label="Sample questions">
               <button type="button" class="sample-chip"
                 data-prompt="Summarize the key takeaways from this playlist.">Summarize key takeaways</button>
@@ -131,9 +157,10 @@
         <div class="player-aspect">
           <div id="yt-player"></div>
           <div id="player-placeholder" class="player-placeholder">
-            <p>Click any citation chip or video below to play it here at the exact timestamp.</p>
+            <p>Add a video, choose one from the list, or click a timestamp in an answer.</p>
           </div>
         </div>
+        <p id="player-fallback" class="player-fallback muted" hidden>If the player won’t load, <a id="watch-youtube" target="_blank" rel="noopener noreferrer">watch on YouTube<span class="visually-hidden"> (opens in a new tab)</span></a>.</p>
       </section>
 
       <section class="card videos-card" aria-labelledby="videos-heading">
@@ -150,16 +177,15 @@
 
   <dialog id="confirm-delete-dialog" closedby="any" aria-labelledby="delete-dialog-title">
     <form method="dialog" class="dialog-form">
-      <h2 id="delete-dialog-title">Delete indexed playlist?</h2>
-      <p id="delete-dialog-desc">This removes all stored transcript vectors for this playlist from Qdrant.</p>
+      <h2 id="delete-dialog-title">Remove this saved item?</h2>
+      <p id="delete-dialog-desc">This removes the video or playlist and its saved captions from your workspace. It does not delete anything from YouTube.</p>
       <div class="dialog-actions">
         <button value="cancel" class="btn btn-secondary">Cancel</button>
-        <button value="confirm" class="btn btn-danger">Delete vectors</button>
+        <button value="confirm" class="btn btn-danger">Remove</button>
       </div>
     </form>
   </dialog>
 
-  <script src="https://www.youtube.com/iframe_api" async></script>
   <script src="/static/app.js" type="module"></script>
 </body>
 

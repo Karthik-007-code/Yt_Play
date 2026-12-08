@@ -212,6 +212,7 @@ label {
 }
 
 input[type="url"],
+#auth-form input,
 select,
 textarea {
   width: 100%;
@@ -225,6 +226,7 @@ textarea {
 }
 
 input[type="url"]:focus,
+#auth-form input:focus,
 select:focus,
 textarea:focus {
   border-color: var(--accent);
@@ -789,3 +791,18 @@ dialog::backdrop {
   justify-content: flex-end;
   gap: 0.5rem;
 }
+/* Workspace and account */
+.brand { color: inherit; text-decoration: none; }
+.brand-name { display: block; font-size: 1.2rem; line-height: 1.2; font-weight: 700; }
+.header-actions { display: flex; gap: .65rem; align-items: center; flex-wrap: wrap; }
+.account-name { color: var(--text-muted); font-size: .85rem; overflow-wrap: anywhere; }
+.auth-gate { min-height: 70vh; padding: clamp(2.5rem, 10vh, 7rem) 1rem 2rem; }
+.auth-card { max-width: 28rem; margin: auto; padding: clamp(1.2rem, 5vw, 2rem); }
+.auth-card h1 { margin: .3rem 0; font-size: clamp(1.65rem, 5vw, 2.1rem); }
+.auth-card p { margin: .4rem 0 1rem; }
+.auth-eyebrow { color: #ffa4a4; font-size: .75rem; font-weight: 700; letter-spacing: .12em; }
+#auth-form { display: grid; gap: .85rem; }
+#auth-form input { min-width: 0; width: 100%; }
+.player-fallback { margin: .65rem 0 0; font-size: .85rem; }
+.player-fallback a { color: #ffa4a4; text-underline-offset: .2em; }
+.progress-play { margin-inline-start: .35rem; }
