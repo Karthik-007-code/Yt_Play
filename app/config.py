@@ -1,6 +1,8 @@
 from functools import lru_cache
+from ipaddress import ip_network
+from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,6 +14,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         populate_by_name=True,
+        hide_input_in_errors=True,
     )
 
     groq_api_key: str = Field(
@@ -86,6 +89,103 @@ class Settings(BaseSettings):
         default_factory=list,
         validation_alias=AliasChoices("cors_origins", "CORS_ORIGINS"),
     )
+
+    rate_limit_enabled: bool = True
+    trusted_proxy_networks: list[str] = Field(default_factory=list)
+    public_origin: str | None = None
+    login_rate_limit: int = Field(default=5, ge=1, le=2592000)
+    login_rate_window_seconds: int = Field(default=60, ge=1, le=2592000)
+    signup_rate_limit: int = Field(default=3, ge=1, le=2592000)
+    signup_rate_window_seconds: int = Field(default=600, ge=1, le=2592000)
+    chat_rate_limit: int = Field(default=20, ge=1, le=2592000)
+    chat_rate_window_seconds: int = Field(default=60, ge=1, le=2592000)
+    ingest_rate_limit: int = Field(default=5, ge=1, le=2592000)
+    ingest_rate_window_seconds: int = Field(default=60, ge=1, le=2592000)
+    delete_rate_limit: int = Field(default=10, ge=1, le=2592000)
+    delete_rate_window_seconds: int = Field(default=60, ge=1, le=2592000)
+    job_rate_limit: int = Field(default=120, ge=1, le=2592000)
+    job_rate_window_seconds: int = Field(default=60, ge=1, le=2592000)
+    private_rate_limit: int = Field(default=120, ge=1, le=2592000)
+    private_rate_window_seconds: int = Field(default=60, ge=1, le=2592000)
+    daily_chat_quota: int = Field(default=100, ge=1, le=2592000)
+    daily_ingest_job_quota: int = Field(default=10, ge=1, le=2592000)
+    daily_video_ingest_quota: int = Field(default=100, ge=1, le=2592000)
+    max_stored_videos_per_tenant: int = Field(default=200, ge=1, le=10000)
+    max_playlists_per_tenant: int = Field(default=20, ge=1, le=2592000)
+    max_active_jobs_per_tenant: int = Field(default=2, ge=1, le=100)
+    max_global_queued_jobs: int = Field(default=50, ge=1, le=1000)
+    max_retained_jobs: int = Field(default=1000, ge=1, le=10000)
+    job_retention_seconds: int = Field(default=86400, ge=1, le=2592000)
+    failed_job_retention_seconds: int = Field(default=86400, ge=1, le=2592000)
+    job_cleanup_interval_seconds: int = Field(default=300, ge=1, le=86400)
+    job_execution_timeout_seconds: int = Field(default=1800, ge=1, le=86400)
+    job_shutdown_timeout_seconds: int = Field(default=15, ge=1, le=120)
+    idempotency_ttl_seconds: int = Field(default=86400, ge=1, le=2592000)
+    health_check_timeout_seconds: int = Field(default=3, ge=1, le=30)
+    health_check_cache_seconds: int = Field(default=15, ge=1, le=300)
+    index_cleanup_grace_seconds: int = Field(default=300, ge=1, le=2592000)
+    max_api_body_bytes: int = Field(default=1048576, ge=1024, le=10485760)
+    max_concurrent_password_checks: int = Field(default=4, ge=1, le=16)
+    max_concurrent_chat_requests: int = Field(default=12, ge=1, le=64)
+    max_transcript_chars: int = Field(default=2000000, ge=1, le=20000000)
+    max_video_chunks: int = Field(default=2000, ge=1, le=5000)
+
+    @field_validator("trusted_proxy_networks")
+    @classmethod
+    def validate_networks(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if ip_network(value).prefixlen == 0:
+                raise ValueError("Use explicit trusted proxy networks.")
+        return values
+
+    @field_validator("public_origin", "cors_origins")
+    @classmethod
+    def validate_origins(cls, value):
+        for origin in value if isinstance(value, list) else [value] if value else []:
+            url = urlsplit(origin)
+            if (
+                url.scheme not in {"http", "https"}
+                or not url.hostname
+                or url.username
+                or url.password
+                or url.path
+                or url.query
+                or url.fragment
+                or "*" in origin
+            ):
+                raise ValueError("Use explicit HTTP origins without a trailing slash.")
+        return value
+
+    @field_validator("qdrant_url")
+    @classmethod
+    def validate_qdrant_url(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            url = urlsplit(value)
+            if (
+                url.scheme not in {"http", "https"}
+                or not url.hostname
+                or url.username
+                or url.password
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError(
+                    "Use an HTTP(S) Qdrant URL without credentials, query or fragment."
+                )
+            if url.port == 0:
+                raise ValueError("Qdrant port must be positive.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_cookie_origin(self):
+        if (
+            self.session_secure
+            and self.public_origin
+            and not self.public_origin.startswith("https://")
+        ):
+            raise ValueError("Secure sessions require an HTTPS public origin.")
+        return self
 
     def missing_required_keys(self) -> list[str]:
         """Return names of any required environment variables that are blank."""

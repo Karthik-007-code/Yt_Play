@@ -13,6 +13,10 @@ const state = {
   videosLoading: false,
   currentVideoId: null,
   isBusy: false,
+  ingestRetry: null,
+  acceptedIngest: null,
+  retryCaptionRequest: null,
+  retryTimers: new Map(),
 };
 
 const els = {
@@ -35,10 +39,12 @@ const els = {
   watchYouTube: document.getElementById("watch-youtube"),
   emptyTitle: document.querySelector("#chat-empty-state .empty-title"),
   healthStatus: document.getElementById("health-status"),
+  usage: document.getElementById("daily-usage"),
   ingestForm: document.getElementById("ingest-form"),
   playlistUrl: document.getElementById("playlist-url"),
   forceIngest: document.getElementById("force-ingest"),
   ingestBtn: document.getElementById("ingest-btn"),
+  retryCaptions: document.getElementById("retry-captions"),
   urlError: document.getElementById("url-error"),
   progressCard: document.getElementById("ingest-progress-card"),
   statusLabel: document.getElementById("ingest-status-label"),
@@ -156,11 +162,51 @@ async function fetchJson(url, options = {}) {
       showSignIn("Your session ended. Sign in again to continue.");
     }
     const detail = typeof data.detail === "string" ? data.detail : data.detail?.[0]?.msg;
-    const error = new Error(detail || `Request failed (${res.status})`);
+    const error = new Error(data.error?.message || detail || `Request failed (${res.status})`);
+    error.code = data.error?.code;
+    error.retrySeconds = Number(res.headers.get("Retry-After")) || 0;
+    error.health = data.checks;
     error.status = res.status;
     throw error;
   }
   return data;
+}
+
+function showRetry(error, element, fallback = error.message) {
+  clearTimeout(state.retryTimers.get(element));
+  state.retryTimers.delete(element);
+  element.textContent = fallback;
+  if (error.code !== "RATE_LIMIT_EXCEEDED" || error.retrySeconds <= 0) return;
+  const deadline = Date.now() + error.retrySeconds * 1000;
+  const update = () => {
+    const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    element.textContent = seconds
+      ? `You're sending requests too quickly. Please try again in ${seconds} seconds.`
+      : "You can try again now.";
+    if (seconds) state.retryTimers.set(element, setTimeout(update, 1000));
+    else state.retryTimers.delete(element);
+  };
+  update();
+}
+
+async function refreshUsage() {
+  const revision = state.sessionRevision;
+  try {
+    const usage = await fetchJson("/api/usage");
+    if (revision !== state.sessionRevision) return;
+    const chat = usage.chat_requests;
+    const jobs = usage.ingestion_jobs;
+    const videos = usage.submitted_videos;
+    els.usage.textContent = `Today: ${chat.used} of ${chat.limit} questions used · ${jobs.remaining} imports and ${videos.remaining} videos left`;
+    els.usage.hidden = false;
+  } catch {
+    if (revision === state.sessionRevision) els.usage.hidden = true;
+  }
+}
+
+function randomRetryKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function setAuthMode(mode) {
@@ -182,6 +228,12 @@ function showSignIn(notice = "") {
   state.sessionRevision += 1;
   state.playlistRevision += 1;
   state.activeJobId = null;
+  state.ingestRetry = null;
+  state.acceptedIngest = null;
+  state.retryCaptionRequest = null;
+  for (const timer of state.retryTimers.values()) clearTimeout(timer);
+  state.retryTimers.clear();
+  els.usage.hidden = true;
   clearTimeout(state.pollTimer);
   state.playlists = [];
   state.activePlaylistId = "";
@@ -196,6 +248,7 @@ function showSignIn(notice = "") {
   els.accountName.textContent = "";
   els.logoutBtn.hidden = true;
   els.progressCard.hidden = true;
+  els.retryCaptions.hidden = true;
   els.ingestVideoList.replaceChildren();
   els.playlistUrl.value = "";
   els.forceIngest.checked = false;
@@ -219,7 +272,7 @@ async function openWorkspace(user) {
   els.accountName.textContent = user.username;
   els.accountName.hidden = false;
   els.logoutBtn.hidden = false;
-  await loadPlaylists();
+  await Promise.all([loadPlaylists(), refreshUsage()]);
 }
 
 async function restoreSession() {
@@ -249,7 +302,7 @@ async function handleAuth(event) {
     await openWorkspace(user);
     els.main.focus();
   } catch (err) {
-    els.authError.textContent = err.message;
+    showRetry(err, els.authError);
     els.authError.hidden = false;
   } finally {
     els.authSubmit.disabled = false;
@@ -271,16 +324,27 @@ async function handleLogout() {
 }
 
 async function checkHealth() {
+  const label = els.healthStatus.querySelector("span:last-child");
   try {
-    const data = await fetchJson("/api/health");
-    const keys = Object.values(data.keys_configured || {});
-    const allKeys = keys.length > 0 && keys.every(Boolean);
-    els.healthStatus.className = `health-pill ${allKeys ? "is-ok" : "is-error"}`;
-    const span = els.healthStatus.querySelector("span:last-child");
-    span.textContent = allKeys ? "Ready" : "Caption tools not configured";
-  } catch (err) {
+    await fetchJson("/api/health/live");
+  } catch {
     els.healthStatus.className = "health-pill is-error";
-    els.healthStatus.querySelector("span:last-child").textContent = "Service unavailable";
+    label.textContent = "PlayTube unavailable";
+    return;
+  }
+  try {
+    await fetchJson("/api/health/ready");
+    els.healthStatus.className = "health-pill is-ok";
+    label.textContent = "Library and search ready";
+  } catch (error) {
+    els.healthStatus.className = "health-pill is-error";
+    if (error.health?.sqlite && error.health.sqlite !== "verified") {
+      label.textContent = "Workspaces temporarily unavailable";
+    } else if (error.health?.gemini === "missing" || error.health?.groq === "missing") {
+      label.textContent = "Caption tools not configured";
+    } else {
+      label.textContent = "Caption search temporarily unavailable";
+    }
   }
 }
 
@@ -325,10 +389,31 @@ function renderPlaylistDropdown(preferredId = null) {
   return setActivePlaylist(targetId);
 }
 
+function searchable(video) {
+  return video.transcript_status === "ready" && video.chunk_count > 0;
+}
+
 function canAsk() {
   if (!state.username || state.videosLoading || !state.activePlaylistId) return false;
   const videoId = els.videoFilter.value;
-  return state.videos.some((video) => (!videoId || video.video_id === videoId) && video.chunk_count > 0);
+  return state.videos.some((video) => (!videoId || video.video_id === videoId) && searchable(video));
+}
+
+function captionRetryRequest() {
+  if (state.retryCaptionRequest) return state.retryCaptionRequest;
+  if (!state.videos.some((video) => video.transcript_status === "error" &&
+      video.transcript_retryable !== false)) return null;
+  const playlistId = state.activePlaylistId;
+  if (!playlistId) return null;
+  const url = playlistId.startsWith("video:")
+    ? `https://www.youtube.com/watch?v=${encodeURIComponent(playlistId.slice(6))}`
+    : `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
+  return { url, force: false };
+}
+
+function refreshCaptionRetry() {
+  els.retryCaptions.hidden = !captionRetryRequest();
+  els.retryCaptions.disabled = els.ingestBtn.disabled;
 }
 
 function refreshChatControls() {
@@ -336,13 +421,19 @@ function refreshChatControls() {
   els.chatInput.disabled = !enabled;
   els.chatSendBtn.disabled = !enabled || state.isBusy;
   document.querySelectorAll(".sample-chip").forEach((chip) => { chip.disabled = !enabled; });
-  els.emptyTitle.textContent = enabled
-    ? "What would you like to know?"
-    : state.videosLoading
-      ? "Checking available captions…"
-      : state.activePlaylistId
-        ? "Nothing to ask yet. You can still watch these videos."
-        : "Add or select a video or playlist to ask questions.";
+  const videoId = els.videoFilter.value;
+  const selected = state.videos.filter((video) => !videoId || video.video_id === videoId);
+  let message = "Add or select a video or playlist to ask questions.";
+  if (enabled) message = "What would you like to know?";
+  else if (state.videosLoading || selected.some((video) => video.transcript_status === "pending")) {
+    message = "Checking available captions…";
+  } else if (selected.some((video) => video.transcript_status === "error")) {
+    message = "Captions couldn’t be prepared. You can retry or keep watching.";
+  } else if (state.activePlaylistId) {
+    message = "No captions are available for questions. You can still watch these videos.";
+  }
+  els.emptyTitle.textContent = message;
+  refreshCaptionRetry();
 }
 
 async function setActivePlaylist(playlistId) {
@@ -371,6 +462,20 @@ async function setActivePlaylist(playlistId) {
   }
 }
 
+function thumbnailFor(video) {
+  try {
+    const thumbnail = new URL(video.thumbnail);
+    if (thumbnail.protocol === "https:" &&
+        /(^|\.)ytimg\.com$/.test(thumbnail.hostname) &&
+        !thumbnail.username && !thumbnail.password) {
+      return thumbnail.href;
+    }
+  } catch {
+    // Missing or malformed metadata uses YouTube's standard thumbnail.
+  }
+  return `https://i.ytimg.com/vi/${encodeURIComponent(video.video_id)}/hqdefault.jpg`;
+}
+
 function renderVideos() {
   els.videoFilter.replaceChildren();
   const allOpt = document.createElement("option");
@@ -396,7 +501,7 @@ function renderVideos() {
   }
 
   for (const vid of state.videos) {
-    if (vid.chunk_count > 0) {
+    if (searchable(vid)) {
       const opt = document.createElement("option");
       opt.value = vid.video_id;
       opt.textContent = vid.video_title;
@@ -417,7 +522,8 @@ function renderVideos() {
 
     const img = document.createElement("img");
     img.className = "video-thumb";
-    img.src = vid.thumbnail || `https://i.ytimg.com/vi/${vid.video_id}/hqdefault.jpg`;
+    img.referrerPolicy = "no-referrer";
+    img.src = thumbnailFor(vid);
     img.alt = "";
     img.loading = "lazy";
     img.width = 84;
@@ -434,7 +540,7 @@ function renderVideos() {
     if (vid.channel) metaParts.push(vid.channel);
     if (vid.duration != null) metaParts.push(formatTime(vid.duration));
     if (vid.language) metaParts.push(vid.language);
-    const captions = vid.chunk_count > 0
+    const captions = searchable(vid)
       ? "Captions ready"
       : vid.transcript_status === "pending"
         ? "Checking captions"
@@ -468,9 +574,14 @@ function showUrlError(msg) {
 
 async function handleIngestSubmit(event) {
   event.preventDefault();
-  showUrlError("");
+  await submitIngest({ url: els.playlistUrl.value.trim(), force: els.forceIngest.checked });
+}
 
-  const url = els.playlistUrl.value.trim();
+async function submitIngest({ url, force }) {
+  if (els.ingestBtn.disabled) return;
+  showUrlError("");
+  clearTimeout(state.retryTimers.get(els.urlError));
+
   const parsed = parseYouTubeLink(url);
   if (!parsed || !state.username) {
     showUrlError("Please enter a valid YouTube video or playlist link.");
@@ -479,23 +590,32 @@ async function handleIngestSubmit(event) {
 
   if (parsed.videoId) playVideoAt(parsed.videoId);
   const revision = state.sessionRevision;
+  const body = JSON.stringify({ url, force });
+  if (state.ingestRetry?.body !== body) state.ingestRetry = { body, key: randomRetryKey() };
   els.ingestBtn.disabled = true;
+  els.retryCaptions.disabled = true;
   try {
     const data = await fetchJson("/api/playlists/ingest", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url,
-        force: els.forceIngest.checked,
-      }),
+      headers: { "Content-Type": "application/json", "Idempotency-Key": state.ingestRetry.key },
+      body,
     });
     if (revision !== state.sessionRevision) return;
+    state.ingestRetry = null;
+    state.acceptedIngest = { url, force };
     state.activeJobId = data.job_id;
+    void refreshUsage();
     startPollingJob(data.job_id, data.playlist_id);
   } catch (err) {
     if (revision !== state.sessionRevision) return;
-    showUrlError(parsed.videoId ? "Couldn’t save the video. You can still watch it in the player." : err.message);
+    if (err.status && err.status < 500 && err.status !== 429) state.ingestRetry = null;
+    els.urlError.hidden = false;
+    showRetry(err, els.urlError, !err.status && parsed.videoId
+      ? "Couldn’t confirm the save. You can retry or keep watching the video."
+      : err.message);
+    void refreshUsage();
     els.ingestBtn.disabled = false;
+    els.retryCaptions.disabled = false;
   }
 }
 
@@ -507,6 +627,7 @@ function startPollingJob(jobId, playlistId) {
   els.progressCard.hidden = false;
   els.ingestWarning.hidden = true;
   els.ingestError.hidden = true;
+  els.retryCaptions.hidden = true;
   els.statusLabel.textContent = "Getting your videos…";
   els.ingestVideoList.replaceChildren();
   els.ingestCounts.textContent = "0 / 0";
@@ -516,19 +637,27 @@ function startPollingJob(jobId, playlistId) {
     try {
       const job = await fetchJson(`/api/jobs/${encodeURIComponent(jobId)}`);
       if (jobId !== state.activeJobId) return;
+      clearTimeout(state.retryTimers.get(els.ingestError));
+      els.ingestError.hidden = true;
       renderJobProgress(job);
 
       if (job.status === "queued" || job.status === "running") {
         state.pollTimer = setTimeout(poll, 1200);
       } else {
         els.ingestBtn.disabled = false;
-        await loadPlaylists(playlistId);
+        refreshCaptionRetry();
+        const refreshes = [loadPlaylists(playlistId), refreshUsage(), checkHealth()];
+        await Promise.all(refreshes);
       }
     } catch (err) {
       if (jobId !== state.activeJobId) return;
       els.ingestError.hidden = false;
-      els.ingestError.textContent = err.message;
-      els.ingestBtn.disabled = false;
+      showRetry(err, els.ingestError);
+      if (err.status === 429 || err.status === 503 || !err.status) {
+        state.pollTimer = setTimeout(poll, Math.max(3, err.retrySeconds) * 1000);
+      } else {
+        els.ingestBtn.disabled = false;
+      }
     }
   };
 
@@ -542,17 +671,26 @@ function renderJobProgress(job) {
 
   els.progressBar.value = job.status === "done" ? 100 : pct;
   els.ingestCounts.textContent = total ? `${processed} of ${total} checked` : "";
-  const labels = { queued: "Getting your videos…", running: "Checking captions…", done: "Finished checking captions", failed: "Couldn’t prepare the captions" };
+  const labels = { queued: "Getting your videos…", running: "Checking captions…", done: "Finished checking captions", failed: "Import needs attention", cancelled: "Import stopped" };
   const titlePart = job.playlist_title ? ` · ${job.playlist_title}` : "";
   els.statusLabel.textContent = `${labels[job.status] || "Checking captions…"}${titlePart}`;
 
   if (job.error) {
     els.ingestError.hidden = false;
-    els.ingestError.textContent = "Something went wrong while checking this link. You can try again or watch the video if it’s already in the player.";
+    els.ingestError.textContent = job.error;
   }
 
   const videos = job.videos || [];
-  const skipped = videos.filter((v) => ["skipped", "failed"].includes(v.status));
+  const terminal = ["done", "failed", "cancelled"].includes(job.status);
+  const retryable = terminal && videos.some((video) => video.retryable);
+  state.retryCaptionRequest = retryable ? state.acceptedIngest : null;
+  refreshCaptionRetry();
+  const failed = videos.find((video) => video.status === "failed");
+  if (terminal && !job.error && failed) {
+    els.ingestError.hidden = false;
+    els.ingestError.textContent = failed.reason;
+  }
+  const skipped = videos.filter((video) => video.status === "skipped" && !video.previous_captions_available);
   els.ingestWarning.hidden = skipped.length === 0;
   if (skipped.length) {
     els.ingestWarning.textContent = skipped.length === 1
@@ -567,7 +705,7 @@ function renderJobProgress(job) {
   els.ingestVideoList.replaceChildren();
   for (const video of videos) {
     const li = document.createElement("li");
-    li.textContent = `${video.title} · ${labelsByVideo[video.status] || "Checking captions…"}`;
+    li.textContent = `${video.title} · ${video.reason || labelsByVideo[video.status] || "Checking captions…"}`;
     if (validVideoId(video.video_id)) {
       const play = document.createElement("button");
       play.type = "button";
@@ -827,11 +965,15 @@ async function handleChatSubmit(event) {
   } catch (err) {
     if (revision === state.chatRevision) {
       loadingMsg.remove();
-      appendMessage("assistant", `Couldn’t answer: ${err.message}`, { found: false });
+      const message = appendMessage("assistant", `Couldn’t answer: ${err.message}`, { found: false });
+      if (err.code === "RATE_LIMIT_EXCEEDED") {
+        showRetry(err, message.querySelector(".message-body") || message);
+      }
     }
   } finally {
     if (revision === state.chatRevision) {
       state.isBusy = false;
+      void refreshUsage();
       refreshChatControls();
       els.chatInput.focus();
     }
@@ -852,6 +994,10 @@ els.authForm.addEventListener("submit", handleAuth);
 els.authSwitch.addEventListener("click", () => setAuthMode(state.authMode === "login" ? "signup" : "login"));
 els.logoutBtn.addEventListener("click", handleLogout);
 els.ingestForm.addEventListener("submit", handleIngestSubmit);
+els.retryCaptions.addEventListener("click", () => {
+  const request = captionRetryRequest();
+  if (request) void submitIngest(request);
+});
 els.videoFilter.addEventListener("change", clearChat);
 els.playlistSelect.addEventListener("change", (e) => {
   setActivePlaylist(e.target.value);
@@ -869,9 +1015,10 @@ els.deleteDialog.addEventListener("close", async () => {
       method: "DELETE",
     });
     clearChat();
-    await loadPlaylists();
+    await Promise.all([loadPlaylists(), refreshUsage()]);
   } catch (err) {
-    showUrlError(err.message);
+    els.urlError.hidden = false;
+    showRetry(err, els.urlError);
   }
 });
 els.chatForm.addEventListener("submit", handleChatSubmit);

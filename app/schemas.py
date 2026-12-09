@@ -6,10 +6,6 @@ from pydantic import BaseModel, Field, field_validator
 class HealthResponse(BaseModel):
     status: str
     keys_configured: dict[str, bool]
-    groq_model: str
-    embed_model: str
-    embed_dim: int
-    qdrant_collection: str
 
 
 class IngestRequest(BaseModel):
@@ -44,19 +40,29 @@ class VideoProgress(BaseModel):
     reason: str | None = None
     chunks_count: int = 0
     language: str | None = None
+    error_code: str | None = None
+    stage: str | None = None
+    retryable: bool = False
+    previous_captions_available: bool = False
 
 
 class JobStatusResponse(BaseModel):
     job_id: str
     playlist_id: str
     playlist_title: str | None = None
-    status: Literal["queued", "running", "done", "failed"]
+    status: Literal["queued", "running", "done", "failed", "cancelled"]
     total_videos: int = 0
     processed: int = 0
     indexed: int = 0
     skipped: list[SkippedVideo] = Field(default_factory=list)
     videos: list[VideoProgress] = Field(default_factory=list)
     error: str | None = None
+    error_code: str | None = None
+    created_at: float | None = None
+    started_at: float | None = None
+    updated_at: float | None = None
+    completed_at: float | None = None
+    expires_at: float | None = None
 
 
 class PlaylistSummary(BaseModel):
@@ -78,6 +84,7 @@ class PlaylistVideo(BaseModel):
     thumbnail: str | None = None
     transcript_status: Literal["pending", "ready", "unavailable", "error"] = "pending"
     transcript_note: str | None = None
+    transcript_retryable: bool | None = None
 
 
 class AccountCredentials(BaseModel):
@@ -101,7 +108,7 @@ class ChatTurn(BaseModel):
 
 class ChatRequest(BaseModel):
     playlist_id: str = Field(..., min_length=1, max_length=200)
-    question: str = Field(..., min_length=1, max_length=2000)
+    question: str = Field(..., min_length=1, max_length=10000)
     video_id: str | None = Field(default=None, max_length=64)
     history: list[ChatTurn] = Field(default_factory=list, max_length=20)
     top_k: int = Field(default=6, ge=1, le=20)

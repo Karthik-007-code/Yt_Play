@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 import json
-import logging
+import math
 import uuid
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
+from qdrant_client.local.qdrant_local import QdrantLocal
 from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
     FilterSelector,
+    IsEmptyCondition,
     MatchAny,
     MatchValue,
+    PayloadField,
     PayloadSchemaType,
     PointStruct,
     VectorParams,
@@ -21,15 +26,41 @@ from qdrant_client.models import (
 
 from app.schemas import PlaylistSummary, PlaylistVideo
 
-logger = logging.getLogger(__name__)
-
 PLAYTUBE_UUID_NAMESPACE = uuid.uuid5(
     uuid.NAMESPACE_URL, "https://playtube.local/transcript-chunks"
 )
 
 
+REQUIRED_INDEXES = ("tenant_id", "playlist_id", "video_id", "index_version")
+PROBE_ID = "playtube-schema-probe"
+QDRANT_CHECKS = (
+    "connectivity",
+    "collection",
+    "vector_configuration",
+    "payload_indexes",
+    "filter_operations",
+)
+
+
 class VectorStoreError(RuntimeError):
-    """Raised when Qdrant operations fail or collection schema mismatches."""
+    """Safe diagnostics for a failed Qdrant operation."""
+
+    def __init__(
+        self,
+        message,
+        *,
+        code="QDRANT_SCHEMA_NOT_READY",
+        phase=None,
+        provider_status=None,
+        fields=(),
+        actual=None,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.phase = phase
+        self.provider_status = provider_status
+        self.fields = fields
+        self.actual = actual
 
 
 @dataclass(frozen=True)
@@ -56,31 +87,20 @@ def _tenant_condition(tenant_id: str) -> FieldCondition:
 
 
 def deterministic_point_id(
-    video_id: str, chunk_index: int, *, playlist_id: str, tenant_id: str
+    video_id: str,
+    chunk_index: int,
+    *,
+    playlist_id: str,
+    tenant_id: str,
+    index_version: str | None = None,
 ) -> str:
     """Give each tenant's playlist its own idempotent copy of a video chunk."""
     _tenant_condition(tenant_id)
-    key = json.dumps(
-        [tenant_id, playlist_id, video_id, chunk_index], separators=(",", ":")
-    )
+    parts = [tenant_id, playlist_id, video_id, chunk_index]
+    if index_version is not None:
+        parts.append(index_version)
+    key = json.dumps(parts, separators=(",", ":"))
     return str(uuid.uuid5(PLAYTUBE_UUID_NAMESPACE, key))
-
-
-def _extract_vector_size(collection_info: Any) -> int | None:
-    vectors = getattr(
-        getattr(getattr(collection_info, "config", None), "params", None),
-        "vectors",
-        None,
-    )
-    if vectors is None:
-        return None
-    if hasattr(vectors, "size"):
-        return int(vectors.size)
-    if isinstance(vectors, dict) and vectors:
-        first = next(iter(vectors.values()))
-        if hasattr(first, "size"):
-            return int(first.size)
-    return None
 
 
 class QdrantVectorStore:
@@ -96,58 +116,171 @@ class QdrantVectorStore:
     ) -> None:
         self.collection_name = collection_name
         self.embed_dim = embed_dim
+        self._schema_lock = Lock()
+        self._revision_lock = Lock()
+        self._schema_revision = 0
         self._client = (
             client
             if client is not None
-            else QdrantClient(url=url, api_key=api_key, timeout=30)
+            else QdrantClient(
+                url=url, api_key=api_key or None, timeout=30, check_compatibility=False
+            )
         )
 
+    @property
+    def payload_indexes_enforced(self):
+        return not isinstance(getattr(self._client, "_client", None), QdrantLocal)
+
+    @property
+    def schema_revision(self):
+        with self._revision_lock:
+            return self._schema_revision
+
+    def _invalidate_schema(self):
+        with self._revision_lock:
+            self._schema_revision += 1
+
+    def _provider_error(self, exc, *, code, phase=None):
+        status = exc.status_code if isinstance(exc, UnexpectedResponse) else None
+        fields = ()
+        if isinstance(exc, UnexpectedResponse) and status == 400:
+            # Inspect the provider response for classification only.
+            content = exc.content.lower()
+            if (
+                b"index required" in content
+                or b"index not found" in content
+                or b"payload index" in content
+            ):
+                code = "QDRANT_PAYLOAD_INDEX_MISSING"
+                fields = tuple(
+                    field for field in REQUIRED_INDEXES if field.encode() in content
+                )
+            elif phase == "filter_operations":
+                code = "QDRANT_FILTER_REJECTED"
+        elif status in (401, 403):
+            code = "QDRANT_AUTH_FAILED"
+        elif isinstance(exc, (ResponseHandlingException, OSError, TimeoutError)) or (
+            status is not None and status >= 500
+        ):
+            code = "QDRANT_UNREACHABLE"
+        if phase or code in {
+            "QDRANT_UNREACHABLE",
+            "QDRANT_AUTH_FAILED",
+            "QDRANT_PAYLOAD_INDEX_MISSING",
+        }:
+            self._invalidate_schema()
+        return VectorStoreError(
+            "Search service operation failed.",
+            code=code,
+            phase=phase,
+            provider_status=status,
+            fields=fields,
+        )
+
+    def _validate_collection(self, info) -> None:
+        vectors = info.config.params.vectors
+        size = getattr(vectors, "size", None)
+        if size != self.embed_dim:
+            raise VectorStoreError(
+                f"Expected an unnamed vector of dimension {self.embed_dim}; got {size}.",
+                phase="vector_configuration",
+                code="QDRANT_VECTOR_CONFIGURATION_MISMATCH",
+            )
+        if getattr(vectors, "distance", None) != Distance.COSINE:
+            raise VectorStoreError(
+                "Qdrant collection must use cosine distance.",
+                phase="vector_configuration",
+                code="QDRANT_VECTOR_CONFIGURATION_MISMATCH",
+            )
+
+    def _missing_indexes(self, info):
+        schema = info.payload_schema or {}
+        incompatible = tuple(
+            field
+            for field in REQUIRED_INDEXES
+            if field in schema and schema[field].data_type != PayloadSchemaType.KEYWORD
+        )
+        if incompatible:
+            raise VectorStoreError(
+                "Payload indexes must be keyword indexes.",
+                phase="payload_indexes",
+                code="QDRANT_PAYLOAD_INDEX_TYPE_MISMATCH",
+                fields=incompatible,
+            )
+        return tuple(field for field in REQUIRED_INDEXES if field not in schema)
+
+    def _probe_filters(self):
+        for version in (PROBE_ID, None):
+            self._client.count(
+                collection_name=self.collection_name,
+                count_filter=self._generation_filter(
+                    PROBE_ID, PROBE_ID, PROBE_ID, version
+                ),
+                exact=True,
+            )
+
+    def check_collection(self) -> None:
+        """Read-only operational probe. Local Qdrant does not enforce payload indexes."""
+        self._inspect_collection(reconcile=False)
+
     def ensure_collection(self) -> None:
-        """Create the Qdrant collection and keyword indexes if missing, or verify vector size."""
+        """Reconcile missing indexes, then verify the operational schema."""
+        with self._schema_lock:
+            self._inspect_collection(reconcile=True)
+            self._invalidate_schema()
+
+    def _inspect_collection(self, *, reconcile):
+        phase = "connectivity"
         try:
             exists = self._client.collection_exists(self.collection_name)
+            phase = "collection"
             if not exists:
-                logger.info(
-                    "Creating Qdrant collection '%s' (dim=%d, distance=Cosine)",
-                    self.collection_name,
-                    self.embed_dim,
-                )
+                if not reconcile:
+                    raise VectorStoreError(
+                        "Search collection is missing.",
+                        phase=phase,
+                        code="QDRANT_COLLECTION_MISSING",
+                    )
                 self._client.create_collection(
                     collection_name=self.collection_name,
                     vectors_config=VectorParams(
-                        size=self.embed_dim,
-                        distance=Distance.COSINE,
+                        size=self.embed_dim, distance=Distance.COSINE
                     ),
                 )
-                self._ensure_payload_indexes(existing_schema={})
-                return
-
             info = self._client.get_collection(self.collection_name)
-            existing_size = _extract_vector_size(info)
-            if existing_size is not None and existing_size != self.embed_dim:
+            phase = "vector_configuration"
+            self._validate_collection(info)
+            phase = "payload_indexes"
+            missing = self._missing_indexes(info)
+            if reconcile and missing:
+                for field in missing:
+                    self._client.create_payload_index(
+                        collection_name=self.collection_name,
+                        field_name=field,
+                        field_schema=PayloadSchemaType.KEYWORD,
+                        wait=True,
+                    )
+                info = self._client.get_collection(self.collection_name)
+                missing = self._missing_indexes(info)
+            if missing and self.payload_indexes_enforced:
                 raise VectorStoreError(
-                    f"Qdrant collection '{self.collection_name}' exists with vector size "
-                    f"{existing_size}, which does not match EMBED_DIM={self.embed_dim}. "
-                    f"Update EMBED_DIM or recreate the collection."
+                    "Required keyword indexes are missing.",
+                    phase=phase,
+                    code="QDRANT_PAYLOAD_INDEX_MISSING",
+                    fields=missing,
                 )
-
-            existing_schema = getattr(info, "payload_schema", None) or {}
-            self._ensure_payload_indexes(existing_schema=existing_schema)
+            phase = "filter_operations"
+            self._probe_filters()
         except VectorStoreError:
+            self._invalidate_schema()
             raise
         except Exception as exc:
-            raise VectorStoreError(
-                f"Failed to verify or create Qdrant collection '{self.collection_name}': {exc}"
+            raise self._provider_error(
+                exc, code="QDRANT_SCHEMA_NOT_READY", phase=phase
             ) from exc
 
-    def _ensure_payload_indexes(self, existing_schema: dict[str, Any]) -> None:
-        for field_name in ("tenant_id", "playlist_id", "video_id"):
-            if field_name not in existing_schema:
-                self._client.create_payload_index(
-                    collection_name=self.collection_name,
-                    field_name=field_name,
-                    field_schema=PayloadSchemaType.KEYWORD,
-                )
+    def close(self) -> None:
+        self._client.close()
 
     def is_video_indexed(
         self, playlist_id: str, video_id: str, *, tenant_id: str
@@ -198,6 +331,59 @@ class QdrantVectorStore:
                 f"Failed deleting chunks for video {video_id}: {exc}"
             ) from exc
 
+    @staticmethod
+    def _video_generation(video_id, version):
+        video = FieldCondition(key="video_id", match=MatchValue(value=video_id))
+        generation = (
+            IsEmptyCondition(is_empty=PayloadField(key="index_version"))
+            if version is None
+            else FieldCondition(key="index_version", match=MatchValue(value=version))
+        )
+        return Filter(must=[video, generation])
+
+    def _generation_filter(self, tenant, playlist, video, version):
+        return Filter(
+            must=[
+                _tenant_condition(tenant),
+                FieldCondition(key="playlist_id", match=MatchValue(value=playlist)),
+                self._video_generation(video, version),
+            ]
+        )
+
+    def delete_generation(self, tenant, playlist, video, version):
+        try:
+            self._client.delete(
+                collection_name=self.collection_name,
+                points_selector=FilterSelector(
+                    filter=self._generation_filter(tenant, playlist, video, version)
+                ),
+                wait=True,
+            )
+        except Exception as exc:
+            raise self._provider_error(
+                exc, code="QDRANT_DELETE_FAILED", phase="filter_operations"
+            ) from exc
+
+    def verify_generation(self, tenant, playlist, video, version, chunks):
+        try:
+            result = self._client.count(
+                collection_name=self.collection_name,
+                count_filter=self._generation_filter(tenant, playlist, video, version),
+                exact=True,
+            )
+        except Exception as exc:
+            raise self._provider_error(
+                exc, code="INDEX_VERIFICATION_FAILED", phase="filter_operations"
+            ) from exc
+        actual = int(result.count)
+        if actual != chunks:
+            raise VectorStoreError(
+                "Replacement index is incomplete.",
+                code="INDEX_GENERATION_INCOMPLETE",
+                actual=actual,
+            )
+        return actual
+
     def upsert_chunks(
         self,
         records: list[dict[str, Any]],
@@ -215,11 +401,16 @@ class QdrantVectorStore:
 
         points: list[PointStruct] = []
         for payload, vector in zip(records, vectors, strict=True):
+            if len(vector) != self.embed_dim or not all(
+                math.isfinite(value) for value in vector
+            ):
+                raise VectorStoreError("Invalid embedding vector.")
             point_id = deterministic_point_id(
                 video_id=str(payload["video_id"]),
                 chunk_index=int(payload["chunk_index"]),
                 playlist_id=str(payload["playlist_id"]),
                 tenant_id=tenant_id,
+                index_version=payload.get("index_version"),
             )
             points.append(
                 PointStruct(
@@ -238,9 +429,7 @@ class QdrantVectorStore:
                 )
             return len(points)
         except Exception as exc:
-            raise VectorStoreError(
-                f"Failed upserting chunks into Qdrant: {exc}"
-            ) from exc
+            raise self._provider_error(exc, code="QDRANT_UPSERT_FAILED") from exc
 
     def search(
         self,
@@ -251,6 +440,7 @@ class QdrantVectorStore:
         *,
         tenant_id: str,
         ready_video_ids: set[str] | None = None,
+        active_versions: dict[str, str | None] | None = None,
     ) -> list[RetrievedChunk]:
         """Run filtered cosine similarity search in Qdrant."""
         must_conditions = [
@@ -267,6 +457,17 @@ class QdrantVectorStore:
             must_conditions.append(
                 FieldCondition(
                     key="video_id", match=MatchAny(any=sorted(ready_video_ids))
+                )
+            )
+        if active_versions is not None:
+            if not active_versions:
+                return []
+            must_conditions.append(
+                Filter(
+                    should=[
+                        self._video_generation(video, version)
+                        for video, version in sorted(active_versions.items())
+                    ]
                 )
             )
         flt = Filter(must=must_conditions)
@@ -290,7 +491,9 @@ class QdrantVectorStore:
                     with_payload=True,
                 )
         except Exception as exc:
-            raise VectorStoreError(f"Qdrant search failed: {exc}") from exc
+            raise self._provider_error(
+                exc, code="QDRANT_SEARCH_FAILED", phase="filter_operations"
+            ) from exc
 
         results: list[RetrievedChunk] = []
         for hit in hits:

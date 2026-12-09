@@ -13,6 +13,7 @@ from html import unescape
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
+import requests
 import yt_dlp
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api._errors import (
@@ -47,6 +48,27 @@ _VTT_TIMESTAMP_RE = re.compile(
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
+class _YouTubeSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", (5, 15))
+        return super().request(method, url, **kwargs)
+
+
+def _transcript_client():
+    return YouTubeTranscriptApi(http_client=_YouTubeSession())
+
+
+class _QuietExtractor:
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        pass
+
+    def error(self, message):
+        logger.warning("YouTube metadata extraction failed.")
+
+
 class YouTubeURLError(ValueError):
     """Raised when a URL is not a valid YouTube video or playlist URL."""
 
@@ -58,8 +80,9 @@ class YouTubeFetchError(RuntimeError):
 class TranscriptSkippedError(RuntimeError):
     """Raised when a single video's transcript cannot be fetched and should be skipped."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, retryable: bool = False) -> None:
         self.reason = reason
+        self.retryable = retryable
         super().__init__(reason)
 
 
@@ -132,7 +155,10 @@ def parse_youtube_url(
     if not raw:
         raise YouTubeURLError("URL cannot be empty.")
 
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise YouTubeURLError("Use a valid YouTube link.") from exc
     if parsed.scheme not in {"http", "https"}:
         raise YouTubeURLError("URL must start with http:// or https://.")
 
@@ -213,6 +239,10 @@ def list_playlist_videos(
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "logger": _QuietExtractor(),
+        "socket_timeout": 15,
+        "retries": 2,
+        "extractor_retries": 2,
         "skip_download": True,
         "extract_flat": "in_playlist" if parsed.kind == "playlist" else False,
         "ignoreerrors": True,
@@ -227,12 +257,12 @@ def list_playlist_videos(
     except yt_dlp.utils.DownloadError as exc:
         raise YouTubeFetchError(f"Failed to fetch YouTube metadata: {exc}") from exc
     except Exception as exc:
-        raise YouTubeFetchError(f"Unexpected error fetching YouTube metadata: {exc}") from exc
+        raise YouTubeFetchError(
+            f"Unexpected error fetching YouTube metadata: {exc}"
+        ) from exc
 
     if not info or not isinstance(info, dict):
-        raise YouTubeFetchError(
-            "Playlist or video is empty, private, or unavailable."
-        )
+        raise YouTubeFetchError("Playlist or video is empty, private, or unavailable.")
 
     if parsed.kind == "video":
         vid = str(info.get("id") or parsed.video_id or "")
@@ -263,7 +293,7 @@ def list_playlist_videos(
         if not entry or not isinstance(entry, dict):
             continue
         vid = entry.get("id")
-        if not vid or not isinstance(vid, str):
+        if not isinstance(vid, str) or not _SAFE_ID_RE.fullmatch(vid) or len(vid) > 64:
             continue
         if vid in seen_ids:
             continue
@@ -412,18 +442,8 @@ def _parse_vtt_subtitles(raw_text: str) -> list[TranscriptSegment]:
         if not match:
             continue
         sh, sm, ss, sms, eh, em, es, ems = match.groups()
-        start = (
-            int(sh or 0) * 3600
-            + int(sm) * 60
-            + int(ss)
-            + int(sms) / 1000.0
-        )
-        end = (
-            int(eh or 0) * 3600
-            + int(em) * 60
-            + int(es)
-            + int(ems) / 1000.0
-        )
+        start = int(sh or 0) * 3600 + int(sm) * 60 + int(ss) + int(sms) / 1000.0
+        end = int(eh or 0) * 3600 + int(em) * 60 + int(es) + int(ems) / 1000.0
         raw_caption = " ".join(lines[ts_idx + 1 :])
         clean_caption = unescape(_TAG_RE.sub("", raw_caption)).strip()
         clean_caption = re.sub(r"\s+", " ", clean_caption)
@@ -441,6 +461,24 @@ def _parse_vtt_subtitles(raw_text: str) -> list[TranscriptSegment]:
     return segments
 
 
+def _trusted_caption_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname in _YOUTUBE_HOSTS
+        and not parsed.username
+        and not parsed.password
+        and parsed.port in (None, 443)
+    )
+
+
+class _CaptionRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _trusted_caption_url(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_transcript_via_ytdlp(
     video_id: str,
     ydl_factory: Callable[[dict[str, Any]], Any] | None = None,
@@ -450,6 +488,10 @@ def _fetch_transcript_via_ytdlp(
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "logger": _QuietExtractor(),
+        "socket_timeout": 15,
+        "retries": 2,
+        "extractor_retries": 2,
         "skip_download": True,
         "writesubtitles": True,
         "writeautomaticsub": True,
@@ -460,7 +502,7 @@ def _fetch_transcript_via_ytdlp(
         with factory(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:  # noqa: BLE001 -- optional extractor fallback
-        logger.debug("yt-dlp fallback info extraction failed for %s: %s", video_id, exc)
+        logger.debug("YouTube caption fallback failed (%s).", type(exc).__name__)
         return None
 
     if not info or not isinstance(info, dict):
@@ -495,15 +537,24 @@ def _fetch_transcript_via_ytdlp(
         for track in ordered_tracks:
             ext = track.get("ext")
             track_url = track.get("url")
-            if ext not in preferred_exts or not track_url:
+            if (
+                ext not in preferred_exts
+                or not isinstance(track_url, str)
+                or not _trusted_caption_url(track_url)
+            ):
                 continue
             try:
                 req = urllib.request.Request(
                     track_url,
                     headers={"User-Agent": "Mozilla/5.0"},
                 )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    payload = resp.read().decode("utf-8", errors="replace")
+                with urllib.request.build_opener(_CaptionRedirect()).open(
+                    req, timeout=15
+                ) as resp:
+                    raw = resp.read(4_000_001)
+                if len(raw) > 4_000_000:
+                    continue
+                payload = raw.decode("utf-8", errors="replace")
 
                 if ext == "json3":
                     segments = _parse_json3_subtitles(payload)
@@ -520,13 +571,7 @@ def _fetch_transcript_via_ytdlp(
                         segments=segments,
                     )
             except Exception as exc:  # noqa: BLE001 -- try the next optional caption track
-                logger.debug(
-                    "yt-dlp subtitle track fetch failed (%s, %s, %s): %s",
-                    video_id,
-                    lang,
-                    ext,
-                    exc,
-                )
+                logger.debug("YouTube caption track failed (%s).", type(exc).__name__)
                 continue
 
     return None
@@ -537,7 +582,7 @@ def fetch_transcript(
     max_retries: int = 3,
     base_delay: float = 1.5,
     api: Any | None = None,
-    api_factory: Callable[[], Any] = YouTubeTranscriptApi,
+    api_factory: Callable[[], Any] = _transcript_client,
     sleep_fn: Callable[[float], None] = time.sleep,
     enable_ytdlp_fallback: bool = True,
     ydl_factory: Callable[[dict[str, Any]], Any] | None = None,
@@ -615,9 +660,11 @@ def fetch_transcript(
             logger.warning(
                 "Unexpected transcript error for video_id=%s: %s",
                 video_id,
-                exc,
+                type(exc).__name__,
             )
-            raise TranscriptSkippedError(f"Transcript error: {type(exc).__name__}") from exc
+            raise TranscriptSkippedError(
+                f"Transcript error: {type(exc).__name__}", retryable=True
+            ) from exc
 
     if enable_ytdlp_fallback:
         logger.info("Attempting yt-dlp subtitle fallback for video_id=%s", video_id)
@@ -626,7 +673,8 @@ def fetch_transcript(
             return fallback_result
 
     raise TranscriptSkippedError(
-        f"YouTube rate limited / blocked ({type(last_rate_error).__name__})"
+        f"YouTube rate limited / blocked ({type(last_rate_error).__name__})",
+        retryable=True,
     )
 
 
@@ -636,7 +684,7 @@ def fetch_url_transcripts(
     prefer_single_video: bool = True,
     inter_video_delay: tuple[float, float] = (1.0, 2.2),
     api: Any | None = None,
-    api_factory: Callable[[], Any] = YouTubeTranscriptApi,
+    api_factory: Callable[[], Any] = _transcript_client,
     ydl_factory: Callable[[dict[str, Any]], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[PlaylistMetadata, list[VideoTranscriptOutcome]]:

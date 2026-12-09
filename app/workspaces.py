@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.migrations import migrate
 from app.schemas import PlaylistSummary, PlaylistVideo
 
 
@@ -37,36 +38,17 @@ class WorkspaceStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS accounts (
-                    tenant_id TEXT PRIMARY KEY, username TEXT COLLATE NOCASE UNIQUE NOT NULL,
-                    salt BLOB NOT NULL, password_digest BLOB NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    digest TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES accounts(tenant_id),
-                    expires_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
-                CREATE TABLE IF NOT EXISTS playlists (
-                    tenant_id TEXT NOT NULL REFERENCES accounts(tenant_id), playlist_id TEXT NOT NULL,
-                    title TEXT NOT NULL, PRIMARY KEY (tenant_id, playlist_id)
-                );
-                CREATE TABLE IF NOT EXISTS videos (
-                    tenant_id TEXT NOT NULL, playlist_id TEXT NOT NULL, video_id TEXT NOT NULL,
-                    position INTEGER NOT NULL, data TEXT NOT NULL,
-                    PRIMARY KEY (tenant_id, playlist_id, video_id),
-                    FOREIGN KEY (tenant_id, playlist_id) REFERENCES playlists(tenant_id, playlist_id)
-                        ON DELETE CASCADE
-                );
-            """)
+            migrate(conn)
 
     @contextmanager
-    def _db(self):
+    def _db(self, *, write: bool = False):
         conn = sqlite3.connect(self.path, timeout=10)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             with conn:
+                if write:
+                    conn.execute("BEGIN IMMEDIATE")
                 yield conn
         finally:
             conn.close()
@@ -92,11 +74,17 @@ class WorkspaceStore:
             return None
         return Workspace(row["tenant_id"], row["username"])
 
-    def create_session(self, account: Workspace, ttl: int) -> str:
+    def create_session(
+        self, account: Workspace, ttl: int, *, replace: str | None = None
+    ) -> str:
         token = secrets.token_urlsafe(32)
         now = int(time.time())
         with self._db() as conn:
             conn.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
+            if replace and len(replace) == 43:
+                conn.execute(
+                    "DELETE FROM sessions WHERE digest=?", (_session_digest(replace),)
+                )
             conn.execute(
                 "INSERT INTO sessions VALUES (?, ?, ?)",
                 (
@@ -131,29 +119,33 @@ class WorkspaceStore:
         self, tenant_id: str, playlist_id: str, title: str, videos: list[PlaylistVideo]
     ) -> None:
         with self._db() as conn:
-            conn.execute(
-                """
-                INSERT INTO playlists VALUES (?, ?, ?) ON CONFLICT(tenant_id, playlist_id)
-                DO UPDATE SET title=excluded.title
-            """,
-                (tenant_id, playlist_id, title),
-            )
-            conn.executemany(
-                """
-                INSERT INTO videos VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(tenant_id, playlist_id, video_id) DO UPDATE SET position=excluded.position
-            """,
-                [
-                    (
-                        tenant_id,
-                        playlist_id,
-                        video.video_id,
-                        position,
-                        video.model_dump_json(),
-                    )
-                    for position, video in enumerate(videos)
-                ],
-            )
+            self._save_playlist(conn, tenant_id, playlist_id, title, videos)
+
+    @staticmethod
+    def _save_playlist(conn, tenant_id, playlist_id, title, videos):
+        conn.execute(
+            """
+            INSERT INTO playlists VALUES (?, ?, ?) ON CONFLICT(tenant_id, playlist_id)
+            DO UPDATE SET title=excluded.title
+        """,
+            (tenant_id, playlist_id, title),
+        )
+        conn.executemany(
+            """
+            INSERT INTO videos (tenant_id, playlist_id, video_id, position, data) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(tenant_id, playlist_id, video_id) DO UPDATE SET position=excluded.position
+        """,
+            [
+                (
+                    tenant_id,
+                    playlist_id,
+                    video.video_id,
+                    position,
+                    video.model_dump_json(),
+                )
+                for position, video in enumerate(videos)
+            ],
+        )
 
     def save_video(
         self, tenant_id: str, playlist_id: str, video: PlaylistVideo

@@ -36,7 +36,14 @@ def _is_retryable_error(exc: Exception) -> bool:
         msg = str(exc).lower()
         return any(
             token in msg
-            for token in ("429", "resource_exhausted", "rate limit", "503", "500", "unavailable")
+            for token in (
+                "429",
+                "resource_exhausted",
+                "rate limit",
+                "503",
+                "500",
+                "unavailable",
+            )
         )
     return isinstance(exc, (TimeoutError, ConnectionError))
 
@@ -65,7 +72,16 @@ class EmbeddingService:
         self.base_delay = base_delay
         self.inter_batch_delay = inter_batch_delay
         self._sleep = sleep_fn
-        self._client = client if client is not None else genai.Client(api_key=api_key)
+        self._client = (
+            client
+            if client is not None
+            else genai.Client(
+                api_key=api_key, http_options=types.HttpOptions(timeout=20000)
+            )
+        )
+
+    def close(self) -> None:
+        self._client.close()
 
     def _embed_batch(self, texts: list[str], task_type: str) -> list[list[float]]:
         config = types.EmbedContentConfig(
@@ -73,7 +89,6 @@ class EmbeddingService:
             output_dimensionality=self.output_dimensionality,
         )
 
-        last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 response = self._client.models.embed_content(
@@ -91,11 +106,8 @@ class EmbeddingService:
             except EmbeddingError:
                 raise
             except Exception as exc:
-                last_exc = exc
                 if not _is_retryable_error(exc) or attempt >= self.max_retries:
-                    raise EmbeddingError(
-                        f"Gemini embedding request failed: {exc}"
-                    ) from exc
+                    raise EmbeddingError("Gemini embedding request failed.") from exc
                 delay = self.base_delay * (2**attempt) + random.uniform(0.0, 0.5)
                 logger.warning(
                     "Gemini embedding transient error (attempt %d/%d): %s; retrying in %.2fs",
@@ -106,7 +118,7 @@ class EmbeddingService:
                 )
                 self._sleep(delay)
 
-        raise EmbeddingError(f"Gemini embedding request failed: {last_exc}")
+        raise EmbeddingError("Gemini embedding request failed.")
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         """Embed document chunks in batches <= 100 using RETRIEVAL_DOCUMENT."""

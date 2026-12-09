@@ -47,15 +47,27 @@ class _FakeQdrantClient:
     def get_collection(self, collection_name: str):
         return SimpleNamespace(
             config=SimpleNamespace(
-                params=SimpleNamespace(vectors=SimpleNamespace(size=self.vector_size))
+                params=SimpleNamespace(
+                    vectors=models.VectorParams(
+                        size=self.vector_size, distance=models.Distance.COSINE
+                    )
+                )
             ),
-            payload_schema={},
+            payload_schema={
+                field: SimpleNamespace(data_type=models.PayloadSchemaType.KEYWORD)
+                for field in self.payload_indexes
+            },
         )
 
     def create_payload_index(
-        self, collection_name: str, field_name: str, field_schema
+        self, collection_name: str, field_name: str, field_schema, wait=False
     ) -> None:
+        assert wait is True
         self.payload_indexes.append(field_name)
+
+    def count(self, **kwargs):
+        assert kwargs["exact"]
+        return SimpleNamespace(count=0)
 
     def upsert(self, collection_name: str, points: list, wait: bool = True) -> None:
         self.upserted_batches.append(points)
@@ -72,7 +84,12 @@ def test_ensure_collection_creates_and_indexes() -> None:
     )
     store.ensure_collection()
     assert fake.created is True
-    assert set(fake.payload_indexes) == {"tenant_id", "playlist_id", "video_id"}
+    assert set(fake.payload_indexes) == {
+        "tenant_id",
+        "playlist_id",
+        "video_id",
+        "index_version",
+    }
 
 
 def test_ensure_collection_raises_on_dim_mismatch() -> None:
